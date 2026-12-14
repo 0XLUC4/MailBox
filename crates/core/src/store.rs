@@ -461,6 +461,44 @@ impl Store {
         )
     }
 
+    /// One row per Message-ID in this account. Prefer the selected copy, then a
+    /// visible copy with a body. Never coalesce messages by subject or preview.
+    pub fn reading_thread(
+        &self,
+        selected: &Message,
+        mut visible: impl FnMut(&Message) -> bool,
+    ) -> Result<Vec<Message>> {
+        let sql = format!(
+            "SELECT id, {}, message_id_header FROM messages \
+            WHERE account_id = ?1 AND thread_id = ?2 \
+            ORDER BY id = ?3 DESC, (body_text <> '' OR coalesce(body_html, '') <> '') DESC, id DESC",
+            Message::COLUMNS.join(", ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![
+            selected.account_id,
+            selected.thread_id,
+            selected.id
+        ])?;
+        let mut seen = std::collections::HashSet::new();
+        let mut thread = Vec::new();
+        while let Some(row) = rows.next()? {
+            let header: String = row.get("message_id_header")?;
+            if !header.is_empty() && seen.contains(&header) {
+                continue;
+            }
+            let mail = Message::from_row(row)?;
+            if visible(&mail) {
+                if !header.is_empty() {
+                    seen.insert(header);
+                }
+                thread.push(mail);
+            }
+        }
+        thread.sort_unstable_by_key(|m| (m.date, m.id));
+        Ok(thread)
+    }
+
     /// Search with the query language of [`crate::search`] (`from:ada has:attachment ...`),
     /// newest first.
     pub fn search_messages(&self, text: &str, limit: usize) -> Result<Vec<Message>> {
@@ -1123,6 +1161,33 @@ pub(crate) mod tests {
                 size: 42,
             }],
         }
+    }
+
+    #[test]
+    fn reading_thread_keeps_selection_and_distinct_replies() {
+        let store = store();
+        let account = account(&store);
+        let inbox = folder(&store, account.id, FolderRole::Inbox);
+        let archive = folder(&store, account.id, FolderRole::Archive);
+        let mut original = message(account.id, inbox.id);
+        let mut selected = message(account.id, archive.id);
+        let mut reply = original.clone();
+        let mut unknown = original.clone();
+        for (mail, header) in [
+            (&mut original, "a@test"),
+            (&mut selected, "a@test"),
+            (&mut reply, "b@test"),
+            (&mut unknown, ""),
+        ] {
+            store.save(mail).unwrap();
+            store.set_message_remote(mail.id, None, header).unwrap();
+        }
+        let visible = store.reading_thread(&selected, |_| true).unwrap();
+        assert_eq!(
+            visible.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [selected.id, reply.id, unknown.id]
+        );
+        assert_eq!(store.list_messages(inbox.id).unwrap().len(), 3);
     }
 
     #[test]

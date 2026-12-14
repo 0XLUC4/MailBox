@@ -409,12 +409,10 @@ pub fn escape_html(text: &str) -> String {
     out
 }
 
-/// Wraps an HTML fragment in a complete document with a sane default font.
+/// Keep the recipient's defaults unless the author explicitly styled a span.
 pub fn html_document(fragment: &str) -> String {
     format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>\
-         <div style=\"font-family:'Segoe UI',-apple-system,Helvetica,Arial,sans-serif;\
-         font-size:14px;line-height:1.45\">{fragment}</div></body></html>"
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>{fragment}</body></html>"#
     )
 }
 
@@ -664,6 +662,14 @@ mod tests {
             text: text.into(),
             style,
         }
+    }
+
+    #[test]
+    fn document_leaves_typography_to_the_recipient() {
+        let fragment = to_html(&parse("Hello **there**"));
+        let page = html_document(&fragment);
+        assert!(page.contains(&fragment));
+        assert!(!page.contains("font-family") && !page.contains("font-size"));
     }
 
     #[test]

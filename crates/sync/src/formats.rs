@@ -358,6 +358,18 @@ mod tests {
     }
 
     #[test]
+    fn outgoing_html_keeps_author_formatting_without_editor_fonts() {
+        use mailbox_core::compose::markup;
+        let mut message = sample_message();
+        let fragment = markup::to_html(&markup::parse("Hello **Bob**"));
+        message.body_html = Some(fragment.clone());
+        let raw = write_eml(&message, None, &[]).unwrap();
+        let html = read_eml(&raw).unwrap().message.body_html.unwrap();
+        assert_eq!(html.trim(), fragment);
+        assert!(!html.contains("font-family") && !html.contains("font-size"));
+    }
+
+    #[test]
     fn eml_export_then_import_keeps_content() {
         let message = sample_message();
         let attachment = AttachmentData {

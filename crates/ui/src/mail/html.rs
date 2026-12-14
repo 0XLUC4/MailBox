@@ -5,6 +5,9 @@
 //! attributes and `javascript:` links are dropped. Remote images are kept as references and
 //! only loaded when the caller allows it ("Show pictures").
 
+#[path = "native_css.rs"]
+mod native_css;
+
 use std::rc::Rc;
 
 use gpui::component::tooltip::Tooltip;
@@ -25,6 +28,7 @@ pub struct SpanStyle {
     pub italic: bool,
     pub underline: bool,
     pub code: bool,
+    css: native_css::Style,
 }
 
 /// A run of text with one style; `link` is a sanitized http(s)/mailto URL.
@@ -354,6 +358,7 @@ struct Builder {
     frames: Vec<Frame>,
     inline: Vec<Span>,
     heading: Option<u8>,
+    css: native_css::Style,
     bold: usize,
     italic: usize,
     underline: usize,
@@ -405,6 +410,7 @@ impl Builder {
 
     fn style(&self) -> SpanStyle {
         SpanStyle {
+            css: self.css,
             bold: self.bold > 0 || self.heading.is_some(),
             italic: self.italic > 0,
             underline: self.underline > 0,
@@ -850,11 +856,14 @@ pub fn parse(html: &str) -> Vec<Block> {
     let mut builder = Builder::new();
     // Hidden element being skipped: its name and how many of the same are open inside it.
     let mut hidden: Option<(String, usize)> = None;
-    for token in tokenize(html) {
+    let tokens = tokenize(html);
+    let css = native_css::embedded(html);
+    let mut cascade = native_css::Cascade::new(&css);
+    for token in &tokens {
         if let Some((name, depth)) = hidden.as_mut() {
-            match &token {
-                Token::Open { name: open, .. } if open == name => *depth += 1,
-                Token::Close(close) if close == name => {
+            match token {
+                Token::Open { name: open, .. } if open == &*name => *depth += 1,
+                Token::Close(close) if close == &*name => {
                     *depth -= 1;
                     if *depth == 0 {
                         hidden = None;
@@ -865,14 +874,29 @@ pub fn parse(html: &str) -> Vec<Block> {
             continue;
         }
         match token {
-            Token::Text(text) => builder.text(&text),
-            Token::Open { name, attrs } if is_hidden(&attrs) => {
-                if !VOID_TAGS.contains(&name.as_str()) {
-                    hidden = Some((name, 1));
+            Token::Text(text) => builder.text(text),
+            Token::Open { name, attrs } => {
+                let style = cascade.open(name, attrs);
+                let void = VOID_TAGS.contains(&name.as_str());
+                if style.hidden || is_hidden(attrs) {
+                    if !void {
+                        hidden = Some((name.clone(), 1));
+                    }
+                    cascade.close(name);
+                } else {
+                    builder.css = style;
+                    builder.open(name, attrs);
+                    if void {
+                        cascade.close(name);
+                        builder.css = cascade.current();
+                    }
                 }
             }
-            Token::Open { name, attrs } => builder.open(&name, &attrs),
-            Token::Close(name) => builder.close(&name),
+            Token::Close(name) => {
+                builder.close(name);
+                cascade.close(name);
+                builder.css = cascade.current();
+            }
         }
     }
     builder.finish()
@@ -947,13 +971,25 @@ pub fn has_own_colors(html: &str) -> bool {
 /// it reads like the rest of the pane, in light and dark themes.
 pub fn with_app_colors(html: &str, colors: &PageColors) -> String {
     let style = format!(
-        "<style>:root{{color-scheme:{};}}html,body{{background:{};color:{};}}a{{color:{};}}</style>",
+        "<style>:root{{color-scheme:{};}}html,body{{background:{};color:{};}}a{{color:{};}}:where(html){{font-family:{};}}</style>",
         colors.scheme(),
         colors.background,
         colors.text,
         colors.link,
+        crate::theme::CSS_UI_FONT,
     );
     insert_style(html, &style)
+}
+
+/// Only supply the browser default. Inherited styles and author rules win.
+pub fn with_default_font(html: &str) -> String {
+    insert_style(
+        html,
+        &format!(
+            "<style>:where(html){{font-family:{};}}</style>",
+            crate::theme::CSS_UI_FONT
+        ),
+    )
 }
 
 /// Designed HTML (with colors of its own) on white paper, in the dark theme. The white is the
@@ -963,7 +999,10 @@ pub fn with_app_colors(html: &str, colors: &PageColors) -> String {
 pub fn on_white(html: &str) -> String {
     insert_style(
         html,
-        "<style>:where(body:not([bgcolor],[background])){background-color:#fff;}</style>",
+        &format!(
+            "<style>:where(body:not([bgcolor],[background])){{background-color:#fff;}}:where(html){{font-family:{};}}</style>",
+            crate::theme::CSS_UI_FONT
+        ),
     )
 }
 
@@ -1163,6 +1202,11 @@ pub struct RenderContext {
 
 fn render_spans(id: ElementId, spans: &[Span], size: Pixels, ctx: &RenderContext) -> AnyElement {
     let t = &ctx.theme;
+    let base = spans.first().map(|s| s.style.css).unwrap_or_default();
+    let size = base.size.map_or(size, |n| px(f32::from(n)));
+    let height = base
+        .line_height
+        .map_or(size * 1.6, |n| px(f32::from(n)).max(size));
     let mut text = String::new();
     let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
     let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
@@ -1171,16 +1215,21 @@ fn render_spans(id: ElementId, spans: &[Span], size: Pixels, ctx: &RenderContext
         text.push_str(&span.text);
         let range = start..text.len();
         let mut style = HighlightStyle::default();
-        if span.style.bold {
+        let css = span.style.css;
+        style.color = css.color.map(crate::theme::hex);
+        if css.background != base.background {
+            style.background_color = css.background.map(crate::theme::hex);
+        }
+        if span.style.bold || css.bold {
             style.font_weight = Some(FontWeight::SEMIBOLD);
         }
-        if span.style.italic {
+        if span.style.italic || css.italic {
             style.font_style = Some(FontStyle::Italic);
         }
         if span.style.code {
             style.background_color = Some(t.hover);
         }
-        if span.style.underline || span.link.is_some() {
+        if css.underline || span.style.underline || span.link.is_some() {
             style.underline = Some(UnderlineStyle {
                 thickness: px(1.),
                 color: Some(if span.link.is_some() {
@@ -1192,7 +1241,7 @@ fn render_spans(id: ElementId, spans: &[Span], size: Pixels, ctx: &RenderContext
             });
         }
         if let Some(href) = &span.link {
-            style.color = Some(t.accent);
+            style.color.get_or_insert(t.accent);
             links.push((range.clone(), href.clone()));
         }
         if style != HighlightStyle::default() && !range.is_empty() {
@@ -1206,25 +1255,42 @@ fn render_spans(id: ElementId, spans: &[Span], size: Pixels, ctx: &RenderContext
     let on_link = ctx.on_link.clone();
     let click_hrefs = hrefs.clone();
     let tooltip_ranges = ranges.clone();
-    div()
-        .text_size(size)
-        .line_height(size * 1.6)
-        .child(
-            InteractiveText::new(id, styled)
-                .on_click(ranges, move |index, window, cx| {
-                    if let Some(href) = click_hrefs.get(index) {
-                        on_link(href, window, cx);
-                    }
-                })
-                .tooltip(move |index, window, cx| {
-                    let position = tooltip_ranges
-                        .iter()
-                        .position(|range| range.contains(&index))?;
-                    let href = hrefs.get(position)?.clone();
-                    Some(Tooltip::new(SharedString::from(href)).build(window, cx))
-                }),
-        )
-        .into_any_element()
+    let mut row = div().text_size(size).line_height(height);
+    if let Some(family) = base.family {
+        row = row.font_family(family);
+    }
+    if let Some(bg) = base.background {
+        row = row
+            .bg(crate::theme::hex(bg))
+            .text_color(crate::theme::text_on(crate::theme::hex(bg)));
+    }
+    if base.padding > 0 {
+        row = row.p(px(f32::from(base.padding)));
+    }
+    if base.radius > 0 {
+        row = row.rounded(px(f32::from(base.radius)));
+    }
+    row = match base.align {
+        Some("center") => row.text_center(),
+        Some("right") => row.text_right(),
+        _ => row,
+    };
+    row.child(
+        InteractiveText::new(id, styled)
+            .on_click(ranges, move |index, window, cx| {
+                if let Some(href) = click_hrefs.get(index) {
+                    on_link(href, window, cx);
+                }
+            })
+            .tooltip(move |index, window, cx| {
+                let position = tooltip_ranges
+                    .iter()
+                    .position(|range| range.contains(&index))?;
+                let href = hrefs.get(position)?.clone();
+                Some(Tooltip::new(SharedString::from(href)).build(window, cx))
+            }),
+    )
+    .into_any_element()
 }
 
 fn child_id(prefix: &str, index: usize) -> String {
@@ -1425,6 +1491,27 @@ mod tests {
     }
 
     #[test]
+    fn native_renderer_applies_embedded_and_inline_styles() {
+        let blocks = parse(
+            r#"<head><style>.box p {color:#135; font-size:22px; text-align:center}
+            .hide {display:none}</style></head><div class="box"><p>Hello <span style="color:#ff6600;font-weight:700">world</span></p>
+            <p class="hide">hidden</p></div><p>Next</p>"#,
+        );
+        assert_eq!(text(&blocks), "Hello world\n\nNext");
+        let Block::Paragraph(spans) = &blocks[0] else {
+            panic!()
+        };
+        assert_eq!(spans[0].style.css.color, Some(0x113355));
+        assert_eq!(spans[1].style.css.color, Some(0xff6600));
+        assert_eq!(spans[1].style.css.size, Some(22));
+        assert!(spans[1].style.css.bold);
+        let Block::Paragraph(last) = &blocks[1] else {
+            panic!()
+        };
+        assert_eq!(last[0].style.css.color, None);
+    }
+
+    #[test]
     fn drops_scripts_styles_and_unsafe_links() {
         let blocks = parse(
             "<html><head><style>p{color:red}</style><title>x</title></head><body>\
@@ -1580,6 +1667,10 @@ mod tests {
         assert!(page.starts_with("  <!DOCTYPE html><style>:root{color-scheme:dark;}"));
         assert!(page.contains("html,body{background:#202124;color:#eee;}"));
         assert!(page.ends_with("</style><meta x><p>Hi</p>"));
+        let sender = "<style>html{font-family:Georgia}</style><p>Hello</p>";
+        let page = with_app_colors(sender, &colors);
+        assert!(page.contains(":where(html){font-family:"));
+        assert!(page.ends_with(sender));
         assert!(with_app_colors("<p>Hi</p>", &colors).starts_with("<style>"));
     }
 
@@ -1587,7 +1678,8 @@ mod tests {
     fn white_paper_goes_after_the_doctype_and_yields_to_the_sender() {
         let page = on_white("<!doctype html><body bgcolor=\"#eee\">x</body>");
         assert!(page.starts_with("<!doctype html><style>:where(body:not([bgcolor],[background]))"));
-        assert!(page.contains("{background-color:#fff;}</style><body bgcolor"));
+        assert!(page.contains("{background-color:#fff;}"));
+        assert!(page.contains("</style><body bgcolor"));
     }
 
     #[test]

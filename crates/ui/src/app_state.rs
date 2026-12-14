@@ -196,7 +196,9 @@ impl AppState {
     }
 
     pub fn select_folder(&mut self, folder: Option<Id>, cx: &mut Context<Self>) {
-        if self.selected_folder != folder {
+        // Choosing a folder exits search, including when returning to the same folder.
+        if self.selected_folder != folder || !self.search_query.is_empty() {
+            self.search_query.clear();
             self.selected_folder = folder;
             self.selected_message = None;
             cx.notify();
@@ -222,6 +224,9 @@ impl AppState {
         let query = query.into();
         if self.search_query != query {
             self.search_query = query;
+            if self.module == Module::Mail {
+                self.selected_message = None;
+            }
             cx.notify();
         }
     }

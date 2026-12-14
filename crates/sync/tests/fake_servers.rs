@@ -39,6 +39,7 @@ struct FakeFolder {
 
 #[derive(Default)]
 struct ImapServer {
+    selections: usize,
     folders: BTreeMap<String, FakeFolder>,
 }
 
@@ -213,6 +214,7 @@ fn serve_imap(stream: TcpStream, server: &Imap) -> std::io::Result<()> {
                 out.write_all(ok.as_bytes())?;
             }
             "SELECT" | "EXAMINE" => {
+                server.selections += 1;
                 selected = args[0].clone();
                 let Some(folder) = server.folders.get(&selected) else {
                     out.write_all(format!("{tag} NO no such folder\r\n").as_bytes())?;
@@ -457,7 +459,9 @@ fn incoming(subject: &str) -> Vec<u8> {
 
 fn sync(backend: &mut dyn MailBackend, input: SyncInput) -> Vec<SyncEvent> {
     let mut events = Vec::new();
-    run_cycle(backend, input, Utc::now(), &mut |event| events.push(event)).unwrap();
+    // The test mail is dated 13 November 2026. Keep it inside the offline window.
+    let now = "2026-11-15T10:00:00Z".parse().unwrap();
+    run_cycle(backend, input, now, &mut |event| events.push(event)).unwrap();
     events
 }
 
@@ -673,6 +677,21 @@ fn fetch_pulls_new_messages_incrementally() {
     assert!(first.has_body);
     assert_eq!(first.parsed.message.body_text.trim(), "Body of first");
     assert!(!first.parsed.message.flags.read);
+
+    // An unchanged mailbox needs exactly one SELECT per folder.
+    let before = servers.imap.lock().unwrap().selections;
+    let unchanged = sync(
+        &mut backend,
+        input(
+            BTreeMap::from([("INBOX".to_owned(), inbox_cursor(&events))]),
+            vec![],
+        ),
+    );
+    assert!(subjects(&unchanged, "INBOX").is_empty());
+    {
+        let server = servers.imap.lock().unwrap();
+        assert_eq!(server.selections - before, server.folders.len());
+    }
 
     // New mail arrives: only it is fetched on the next cycle.
     servers

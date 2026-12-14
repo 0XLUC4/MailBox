@@ -59,7 +59,7 @@ pub fn onboarding(state: Entity<AppState>, cx: &App) -> Div {
     let language_state = state.clone();
     let language = segmented(
         "onboarding-language",
-        &[("English", Language::En), ("Français", Language::Fr)],
+        Language::OPTIONS,
         prefs(cx).language,
         move |value, _, cx| update_settings(&language_state, cx, |s| s.language = value),
         cx,

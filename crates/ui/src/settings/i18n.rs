@@ -1,8 +1,11 @@
-//! Minimal i18n: English strings are the keys, French translations live in a static table.
+//! Minimal i18n: English strings are the keys, French and Simplified Chinese use static tables.
 //!
 //! ```ignore
 //! div().child(tr(cx, "New mail")) // "Nouveau message" when the language is French
 //! ```
+
+#[path = "zh_cn.rs"]
+mod zh_cn;
 
 use gpui::App;
 use mailbox_core::settings::Language;
@@ -11,6 +14,35 @@ use super::prefs;
 
 /// English -> French. Missing entries fall back to English.
 const FR: &[(&str, &str)] = &[
+    ("No message selected", "Aucun message sélectionné"),
+    (
+        "Pick a message in the list to read it here.",
+        "Sélectionnez un message dans la liste pour le lire ici.",
+    ),
+    ("Message unavailable", "Message indisponible"),
+    (
+        "It was deleted or moved away.",
+        "Ce message a été supprimé ou déplacé.",
+    ),
+    ("Edit draft", "Modifier le brouillon"),
+    ("More actions", "Autres actions"),
+    ("Copy text", "Copier le texte"),
+    ("Zoom out", "Réduire le zoom"),
+    ("Zoom in", "Agrandir"),
+    (
+        "Pictures were blocked to protect your privacy.",
+        "Les images ont été bloquées pour protéger votre vie privée.",
+    ),
+    ("Show pictures", "Afficher les images"),
+    ("Always from this sender", "Toujours pour cet expéditeur"),
+    ("Save all", "Tout enregistrer"),
+    ("Double-click to open", "Double-cliquer pour ouvrir"),
+    ("To:", "À :"),
+    ("Cc:", "Cc :"),
+    (
+        "{} messages in this conversation",
+        "{} messages dans cette conversation",
+    ),
     // modules & tabs
     ("Mail", "Courrier"),
     ("Calendar", "Calendrier"),
@@ -1641,13 +1673,16 @@ const FR: &[(&str, &str)] = &[
 
 /// Translates an English UI string for `language`.
 pub fn translate(language: Language, english: &'static str) -> &'static str {
-    match language {
-        Language::En => english,
-        Language::Fr => FR
-            .iter()
-            .find(|(en, _)| *en == english)
-            .map_or(english, |(_, fr)| fr),
-    }
+    use std::{collections::HashMap, sync::LazyLock};
+    type Catalog = HashMap<&'static str, &'static str>;
+    static FRENCH: LazyLock<Catalog> = LazyLock::new(|| FR.iter().copied().collect());
+    static CHINESE: LazyLock<Catalog> = LazyLock::new(|| zh_cn::ZH_CN.iter().copied().collect());
+    let catalog = match language {
+        Language::En => return english,
+        Language::Fr => &FRENCH,
+        Language::ZhCn => &CHINESE,
+    };
+    catalog.get(english).copied().unwrap_or(english)
 }
 
 /// Translates an English UI string for the current language.
@@ -1664,6 +1699,24 @@ mod tests {
         assert_eq!(translate(Language::Fr, "New mail"), "Nouveau message");
         assert_eq!(translate(Language::En, "New mail"), "New mail");
         assert_eq!(translate(Language::Fr, "Not translated"), "Not translated");
+    }
+
+    #[test]
+    fn simplified_chinese_catalog_is_complete() {
+        assert_eq!(zh_cn::ZH_CN.len(), FR.len());
+        for &(key, _) in FR {
+            let entries: Vec<_> = zh_cn::ZH_CN.iter().filter(|(en, _)| *en == key).collect();
+            assert_eq!(entries.len(), 1, "{key}");
+            let translated = translate(Language::ZhCn, key);
+            assert!(!translated.is_empty());
+            assert_eq!(
+                key.matches("{}").count(),
+                translated.matches("{}").count(),
+                "{key}"
+            );
+        }
+        assert_eq!(translate(Language::ZhCn, "New mail"), "新建邮件");
+        assert_eq!(translate(Language::ZhCn, "Unknown"), "Unknown");
     }
 
     #[test]

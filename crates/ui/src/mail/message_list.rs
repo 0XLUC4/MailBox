@@ -89,6 +89,15 @@ const GROUP_LABELS: [&str; 9] = [
     "Low importance",
 ];
 
+fn selection_range(ids: &[Id], start: Id, end: Id) -> Vec<Id> {
+    let a = ids.iter().position(|&id| id == start);
+    let b = ids.iter().position(|&id| id == end);
+    match (a, b) {
+        (Some(a), Some(b)) => ids[a.min(b)..=a.max(b)].to_vec(),
+        _ => vec![end],
+    }
+}
+
 pub struct MessageListView {
     state: Entity<AppState>,
     prefs: Entity<MailPrefs>,
@@ -99,6 +108,9 @@ pub struct MessageListView {
     /// Selected message ids (order of selection) and the last clicked one.
     selection: Vec<Id>,
     anchor: Option<Id>,
+    // The moving cursor is anchor. The opposite end stays fixed while Shift is held.
+    range_start: Option<Id>,
+    pending_read: Option<Task<()>>,
     /// Compact density (from the settings).
     compact: bool,
     // Cache, reloaded only when the source or the store content changes.
@@ -147,6 +159,8 @@ impl MessageListView {
             expanded: HashSet::new(),
             selection: Vec::new(),
             anchor: None,
+            range_start: None,
+            pending_read: None,
             compact: false,
             source: (None, String::new()),
             loaded_revision: None,
@@ -226,6 +240,13 @@ impl MessageListView {
         }
         let selected = state.selected_message();
 
+        if source_changed
+            || selected != self.anchor
+            || state.module() != crate::app_state::Module::Mail
+        {
+            self.pending_read = None;
+            self.range_start = None;
+        }
         if source_changed {
             self.source = source;
             self.selection.clear();
@@ -240,6 +261,7 @@ impl MessageListView {
                 self.selection = vec![id];
                 self.anchor = Some(id);
             }
+            Some(id) if !self.positions.contains_key(&id) => self.selection.clear(),
             None if self.selection.len() == 1 => self.selection.clear(),
             _ => {}
         }
@@ -396,6 +418,8 @@ impl MessageListView {
 
     /// Replaces the selection; `open` shows `primary` in the reading pane and marks it read.
     fn set_selection(&mut self, selection: Vec<Id>, primary: Option<Id>, cx: &mut Context<Self>) {
+        self.pending_read = None;
+        self.range_start = None;
         self.selection = selection;
         self.anchor = primary;
         if let Some(row) = primary.and_then(|id| self.row_of(id)) {
@@ -429,39 +453,56 @@ impl MessageListView {
             None => {}
             Some(0) => ops::set_read(&self.state, ids, true, cx),
             Some(secs) => {
-                cx.spawn(async move |this, cx| {
+                self.pending_read = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_secs(u64::from(secs)))
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        if this.state.read(cx).selected_message() == Some(id) {
+                        if this.state.read(cx).selected_message() == Some(id)
+                            && this.selection == [id]
+                            && prefs(cx).mark_read_after_secs == Some(secs)
+                        {
                             ops::set_read(&this.state, ids, true, cx);
                         }
                     });
-                })
-                .detach();
+                }));
             }
         }
     }
 
+    fn extend_to(&mut self, ids: &[Id], id: Id, cx: &mut Context<Self>) {
+        let start = self.range_start.or(self.anchor).unwrap_or(id);
+        self.pending_read = None;
+        self.selection = selection_range(ids, start, id);
+        self.range_start = Some(if self.selection.contains(&start) {
+            start
+        } else {
+            id
+        });
+        self.anchor = Some(id);
+        if let Some(row) = self.row_of(id) {
+            self.scroll_handle
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        self.state
+            .update(cx, |state, cx| state.select_message(Some(id), cx));
+        cx.notify();
+    }
+
+    fn open_message(&self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::compose::is_draft(self.state.read(cx), id) {
+            crate::compose::edit_draft(&self.state, id, window, cx);
+        } else {
+            message_window::open(self.state.clone(), id, cx);
+        }
+    }
+
     fn click(&mut self, id: Id, modifiers: Modifiers, cx: &mut Context<Self>) {
-        if modifiers.shift
-            && let Some(anchor) = self.anchor
-        {
-            let ids = self.visible_ids();
-            let (Some(a), Some(b)) = (
-                ids.iter().position(|&x| x == anchor),
-                ids.iter().position(|&x| x == id),
-            ) else {
-                return self.set_selection(vec![id], Some(id), cx);
-            };
-            let range = ids[a.min(b)..=a.max(b)].to_vec();
-            // Keep the anchor so further shift-clicks extend from it.
-            self.selection = range;
-            self.state
-                .update(cx, |state, cx| state.select_message(Some(id), cx));
-            cx.notify();
+        if modifiers.shift && self.anchor.is_some() {
+            self.extend_to(&self.visible_ids(), id, cx);
         } else if modifiers.control || modifiers.platform {
+            self.pending_read = None;
+            self.range_start = None;
             let mut selection = self.selection.clone();
             if let Some(index) = selection.iter().position(|&x| x == id) {
                 selection.remove(index);
@@ -526,17 +567,7 @@ impl MessageListView {
         };
         let id = ids[next];
         if extend && !self.selection.is_empty() {
-            if !self.selection.contains(&id) {
-                self.selection.push(id);
-            }
-            self.anchor = Some(id);
-            if let Some(row) = self.row_of(id) {
-                self.scroll_handle
-                    .scroll_to_item(row, ScrollStrategy::Nearest);
-            }
-            self.state
-                .update(cx, |state, cx| state.select_message(Some(id), cx));
-            cx.notify();
+            self.extend_to(&ids, id, cx);
         } else {
             self.set_selection(vec![id], Some(id), cx);
         }
@@ -752,6 +783,8 @@ impl MessageListView {
                             cx.stop_propagation();
                             s3.update(cx, |this, cx| {
                                 if !this.selection.contains(&id) {
+                                    this.range_start = None;
+                                    this.pending_read = None;
                                     this.selection = vec![id];
                                     this.anchor = Some(id);
                                 }
@@ -1003,10 +1036,8 @@ impl MessageListView {
             .child(quick)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.focus_handle.focus(window, cx);
-                if event.click_count() >= 2 && crate::compose::is_draft(this.state.read(cx), id) {
-                    crate::compose::edit_draft(&this.state, id, window, cx);
-                } else if event.click_count() >= 2 {
-                    message_window::open(this.state.clone(), id, cx);
+                if event.click_count() >= 2 {
+                    this.open_message(id, window, cx);
                 } else {
                     this.click(id, event.modifiers(), cx);
                 }
@@ -1015,6 +1046,8 @@ impl MessageListView {
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {
                     if !this.selection.contains(&id) {
+                        this.range_start = None;
+                        this.pending_read = None;
                         this.selection = vec![id];
                         this.anchor = Some(id);
                         this.state
@@ -1478,6 +1511,8 @@ impl Render for MessageListView {
             .on_action(cx.listener(|this, _: &SelectAllMessages, _, cx| {
                 let ids = this.visible_ids();
                 let primary = this.anchor.or_else(|| ids.first().copied());
+                this.range_start = None;
+                this.pending_read = None;
                 this.selection = ids;
                 this.anchor = primary;
                 cx.notify();
@@ -1543,9 +1578,9 @@ impl Render for MessageListView {
                     message_menu::open_category_dialog(this.state.clone(), ids, window, cx)
                 })
             }))
-            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
+            .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
                 if let Some(id) = this.anchor {
-                    message_window::open(this.state.clone(), id, cx);
+                    this.open_message(id, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ExpandThread, _, cx| {
@@ -1565,5 +1600,19 @@ impl Render for MessageListView {
             .child(filters)
             .children(selection_bar)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selection_range;
+    #[test]
+    fn shift_range_shrinks_and_can_cross_its_origin() {
+        let ids = [8, 4, 17, 3];
+        assert_eq!(selection_range(&ids, 4, 3), [4, 17, 3]);
+        assert_eq!(selection_range(&ids, 4, 17), [4, 17]);
+        assert_eq!(selection_range(&ids, 4, 4), [4]);
+        assert_eq!(selection_range(&ids, 4, 8), [8, 4]);
+        assert_eq!(selection_range(&ids, 99, 3), [3]);
     }
 }

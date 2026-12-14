@@ -238,23 +238,22 @@ impl MailBackend for ImapSmtpBackend {
     }
 
     fn status(&mut self, path: &str) -> SyncResult<FolderStatus> {
-        let mailbox = self.with_session(|session, _| session.select(path))?;
-        Ok(FolderStatus {
-            uid_validity: mailbox.uid_validity.unwrap_or(0),
-            uid_next: mailbox.uid_next.unwrap_or(0),
-        })
-    }
-
-    fn fetch_flags(&mut self, path: &str) -> SyncResult<Vec<(Uid, RemoteFlags)>> {
         self.with_session(|session, _| {
-            if session.select(path)?.exists == 0 {
-                return Ok(Vec::new());
-            }
-            let fetches = session.uid_fetch("1:*", "(UID FLAGS)")?;
-            Ok(fetches
-                .iter()
-                .filter_map(|fetch| Some((fetch.uid?, flags_of(fetch))))
-                .collect())
+            let mailbox = session.select(path)?;
+            let flags = if mailbox.exists == 0 {
+                Vec::new()
+            } else {
+                session
+                    .uid_fetch("1:*", "(UID FLAGS)")?
+                    .iter()
+                    .filter_map(|fetch| Some((fetch.uid?, flags_of(fetch))))
+                    .collect()
+            };
+            Ok(FolderStatus {
+                uid_validity: mailbox.uid_validity.unwrap_or(0),
+                uid_next: mailbox.uid_next.unwrap_or(0),
+                flags,
+            })
         })
     }
 

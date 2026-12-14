@@ -3,7 +3,7 @@
 //! bodies are shown exactly as sent by the system web engine on Windows (see `webview`), plain
 //! text and other platforms use our renderer. Remote pictures stay blocked until "Show pictures".
 
-use crate::settings::{prefs, tr};
+use crate::settings::{i18n::translate, prefs, tr};
 use mailbox_core::dates::LocalizedFormat;
 use mailbox_core::settings::Language;
 use std::collections::{HashMap, HashSet};
@@ -66,6 +66,7 @@ pub struct ReadingPaneView {
     viewing: Option<Id>,
     /// …while this message is selected.
     viewing_for: Option<Id>,
+    expanded: bool,
     thread_cache: Option<ThreadCache>,
     /// Parsed bodies by message id, with the body length used to detect edits.
     bodies: HashMap<Id, (usize, Rc<Vec<Block>>)>,
@@ -168,6 +169,7 @@ impl ReadingPaneView {
             blocked: HashSet::new(),
             viewing: None,
             viewing_for: None,
+            expanded: false,
             thread_cache: None,
             bodies: HashMap::new(),
             inline_parts: HashMap::new(),
@@ -282,7 +284,7 @@ impl ReadingPaneView {
                         .primary()
                         .compact()
                         .icon(IconName::SquarePen)
-                        .label("Edit draft")
+                        .label(tr(cx, "Edit draft"))
                         .on_click(move |_, window, cx| {
                             crate::compose::edit_draft(&state, id, window, cx)
                         }),
@@ -293,7 +295,7 @@ impl ReadingPaneView {
                     .ghost()
                     .compact()
                     .icon(IconName::Reply)
-                    .label("Reply")
+                    .label(tr(cx, "Reply"))
                     .on_click(compose(ComposeKind::Reply, self.state.clone())),
             )
             .child(
@@ -301,7 +303,7 @@ impl ReadingPaneView {
                     .ghost()
                     .compact()
                     .icon(IconName::ReplyAll)
-                    .label("Reply all")
+                    .label(tr(cx, "Reply all"))
                     .on_click(compose(ComposeKind::ReplyAll, self.state.clone())),
             )
             .child(
@@ -309,7 +311,7 @@ impl ReadingPaneView {
                     .ghost()
                     .compact()
                     .icon(IconName::Forward)
-                    .label("Forward")
+                    .label(tr(cx, "Forward"))
                     .on_click(compose(ComposeKind::Forward, self.state.clone())),
             )
             .child(toolbar_separator(cx))
@@ -317,7 +319,7 @@ impl ReadingPaneView {
                 el.child(
                     IconButton::new("pane-archive", IconName::Archive)
                         .tooltip_above()
-                        .tooltip("Archive")
+                        .tooltip(tr(cx, "Archive"))
                         .on_click(move |_, _, cx| {
                             ops::move_to_role(&s_archive, vec![id], FolderRole::Archive, cx)
                         }),
@@ -337,7 +339,7 @@ impl ReadingPaneView {
                 IconButton::new("pane-flag", IconName::Flag)
                     .active(flagged)
                     .tooltip_above()
-                    .tooltip(if flagged { "Clear flag" } else { "Flag" })
+                    .tooltip(tr(cx, if flagged { "Clear flag" } else { "Flag" }))
                     .on_click(move |_, _, cx| ops::set_flag(&s_flag, vec![id], !flagged, cx)),
             )
             .child(
@@ -350,11 +352,14 @@ impl ReadingPaneView {
                     },
                 )
                 .tooltip_above()
-                .tooltip(if read {
-                    "Mark as unread"
-                } else {
-                    "Mark as read"
-                })
+                .tooltip(tr(
+                    cx,
+                    if read {
+                        "Mark as unread"
+                    } else {
+                        "Mark as read"
+                    },
+                ))
                 .on_click(move |_, _, cx| ops::set_read(&s_read, vec![id], !read, cx)),
             )
             .child(
@@ -362,11 +367,11 @@ impl ReadingPaneView {
                     .ghost()
                     .small()
                     .icon(IconName::Ellipsis)
-                    .tooltip("More actions")
+                    .tooltip(tr(cx, "More actions"))
                     .dropdown_menu(move |menu, window, cx| {
                         let state = text_state.clone();
                         let menu = menu.item(
-                            PopupMenuItem::new("Copy text")
+                            PopupMenuItem::new(tr(cx, "Copy text"))
                                 .icon(IconName::Copy)
                                 .on_click(move |_, _, cx| {
                                     let text = state
@@ -395,7 +400,7 @@ impl ReadingPaneView {
                 el.child(
                     IconButton::new("pane-popout", IconName::SquareArrowOutUpRight)
                         .tooltip_above()
-                        .tooltip("Open in new window")
+                        .tooltip(tr(cx, "Open in new window"))
                         .on_click(move |_, _, cx| {
                             message_window::open(popout_state.clone(), id, cx)
                         }),
@@ -413,7 +418,7 @@ impl ReadingPaneView {
             .child(
                 IconButton::new("zoom-out", IconName::ZoomOut)
                     .tooltip_above()
-                    .tooltip("Zoom out")
+                    .tooltip(tr(cx, "Zoom out"))
                     .on_click(cx.listener(|this, _, _, cx| this.step_zoom(-1, cx))),
             )
             .child(
@@ -429,7 +434,7 @@ impl ReadingPaneView {
             .child(
                 IconButton::new("zoom-in", IconName::ZoomIn)
                     .tooltip_above()
-                    .tooltip("Zoom in")
+                    .tooltip(tr(cx, "Zoom in"))
                     .on_click(cx.listener(|this, _, _, cx| this.step_zoom(1, cx))),
             )
     }
@@ -481,7 +486,7 @@ impl ReadingPaneView {
                             .line_height(px(26.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if message.subject.is_empty() {
-                                "(no subject)".to_owned()
+                                tr(cx, "(no subject)").to_owned()
                             } else {
                                 message.subject.clone()
                             }),
@@ -498,7 +503,7 @@ impl ReadingPaneView {
                             .items_center()
                             .gap(SPACE_1)
                             .when(message.flags.pinned, |el| {
-                                el.child(Badge::new("Pinned").color(t.accent))
+                                el.child(Badge::new(tr(cx, "Pinned")).color(t.accent))
                             })
                             .when(message.flags.flagged, |el| {
                                 let label = match due {
@@ -545,13 +550,13 @@ impl ReadingPaneView {
                 div()
                     .flex_1()
                     .text_color(t.text_muted)
-                    .child("Pictures were blocked to protect your privacy."),
+                    .child(tr(cx, "Pictures were blocked to protect your privacy.")),
             )
             .child(
                 Button::new(("show-pictures", id as u64))
                     .compact()
                     .icon(IconName::Image)
-                    .label("Show pictures")
+                    .label(tr(cx, "Show pictures"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show_pictures.insert(id);
                         cx.notify();
@@ -561,7 +566,7 @@ impl ReadingPaneView {
                 Button::new(("always-pictures", id as u64))
                     .compact()
                     .ghost()
-                    .label("Always from this sender")
+                    .label(tr(cx, "Always from this sender"))
                     .on_click(move |_, _, cx| {
                         let command = Command::SetSetting {
                             key: key.clone(),
@@ -572,19 +577,24 @@ impl ReadingPaneView {
             )
     }
 
-    fn attachments(&self, message: &Message, t: &Theme) -> Div {
-        let message_id = message.id;
+    fn attachments(
+        &self,
+        message_id: Id,
+        attachments: &[mailbox_core::Attachment],
+        t: &Theme,
+        cx: &App,
+    ) -> Div {
         let all_state = self.state.clone();
         // Downloaded pictures are previewed above the chips (click opens them).
-        let previews = message
-            .attachments
+        let previews = attachments
             .iter()
             .enumerate()
             .filter(|(_, attachment)| crate::attachments::is_image(attachment))
             .filter_map(|(index, attachment)| {
                 let path = crate::attachments::stored(message_id, &attachment.name)?;
                 let (state, name) = (self.state.clone(), attachment.name.clone());
-                let tooltip: SharedString = format!("Open {}", attachment.name).into();
+                let tooltip: SharedString =
+                    tr(cx, "Open {}").replace("{}", &attachment.name).into();
                 let accent = t.accent;
                 Some(
                     div()
@@ -646,120 +656,96 @@ impl ReadingPaneView {
             .flex_wrap()
             .items_center()
             .gap(SPACE_2)
-            .children(
-                message
-                    .attachments
-                    .iter()
-                    .enumerate()
-                    .map(|(index, attachment)| {
-                        let key = (message.id as u64) * 1000 + index as u64;
-                        let (open_state, save_state) = (self.state.clone(), self.state.clone());
-                        let (open_name, save_name) =
-                            (attachment.name.clone(), attachment.name.clone());
-                        let (preview_state, preview_name) =
-                            (self.state.clone(), attachment.name.clone());
-                        let tooltip: SharedString = format!(
-                            "{} ({}) - double-click to open",
-                            attachment.name,
-                            human_size(attachment.size)
-                        )
-                        .into();
-                        let accent = t.accent;
+            .children(attachments.iter().enumerate().map(|(index, attachment)| {
+                let key = (message_id as u64) * 1000 + index as u64;
+                let (open_state, save_state) = (self.state.clone(), self.state.clone());
+                let (open_name, save_name) = (attachment.name.clone(), attachment.name.clone());
+                let (preview_state, preview_name) = (self.state.clone(), attachment.name.clone());
+                let tooltip: SharedString = format!(
+                    "{} ({}) - {}",
+                    attachment.name,
+                    human_size(attachment.size),
+                    tr(cx, "Double-click to open")
+                )
+                .into();
+                let accent = t.accent;
+                div()
+                    .id(("att-chip", key))
+                    .cursor_pointer()
+                    .hover(move |style| style.border_color(accent))
+                    .tooltip(move |window, cx| tooltip_above(tooltip.clone(), window, cx))
+                    // Double-click opens, like a file in Explorer.
+                    .on_click(move |event, _, cx| {
+                        if event.click_count() >= 2 {
+                            crate::attachments::open(&preview_state, message_id, &preview_name, cx)
+                        }
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .h(px(44.))
+                    .pl(SPACE_2)
+                    .pr(SPACE_1)
+                    .rounded(RADIUS_LG)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.elevated)
+                    .child(
                         div()
-                            .id(("att-chip", key))
-                            .cursor_pointer()
-                            .hover(move |style| style.border_color(accent))
-                            .tooltip(move |window, cx| tooltip_above(tooltip.clone(), window, cx))
-                            // Double-click opens, like a file in Explorer.
-                            .on_click(move |event, _, cx| {
-                                if event.click_count() >= 2 {
-                                    crate::attachments::open(
-                                        &preview_state,
-                                        message_id,
-                                        &preview_name,
-                                        cx,
-                                    )
-                                }
-                            })
                             .flex()
-                            .flex_row()
                             .items_center()
-                            .gap(SPACE_2)
-                            .h(px(44.))
-                            .pl(SPACE_2)
-                            .pr(SPACE_1)
-                            .rounded(RADIUS_LG)
-                            .border_1()
-                            .border_color(t.border)
-                            .bg(t.elevated)
+                            .justify_center()
+                            .size(px(28.))
+                            .rounded(RADIUS_MD)
+                            .bg(t.accent_subtle)
+                            .text_color(t.accent)
+                            .child(Icon::new(attachment_icon(attachment)).size(ICON_SIZE_SM)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .max_w(px(180.))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(28.))
-                                    .rounded(RADIUS_MD)
-                                    .bg(t.accent_subtle)
-                                    .text_color(t.accent)
-                                    .child(
-                                        Icon::new(attachment_icon(attachment)).size(ICON_SIZE_SM),
-                                    ),
+                                    .truncate()
+                                    .text_size(TEXT_SM)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(attachment.name.clone()),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .max_w(px(180.))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(TEXT_SM)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(attachment.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(TEXT_XS)
-                                            .text_color(t.text_subtle)
-                                            .child(human_size(attachment.size)),
-                                    ),
-                            )
-                            .child(
-                                IconButton::new(("att-open", key), IconName::ExternalLink)
-                                    .size(px(24.))
-                                    .icon_size(px(13.))
-                                    .tooltip("Open")
-                                    .on_click(move |_, _, cx| {
-                                        crate::attachments::open(
-                                            &open_state,
-                                            message_id,
-                                            &open_name,
-                                            cx,
-                                        )
-                                    }),
-                            )
-                            .child(
-                                IconButton::new(("att-save", key), IconName::Download)
-                                    .size(px(24.))
-                                    .icon_size(px(13.))
-                                    .tooltip("Save")
-                                    .on_click(move |_, _, cx| {
-                                        crate::attachments::save(
-                                            &save_state,
-                                            message_id,
-                                            &save_name,
-                                            cx,
-                                        )
-                                    }),
-                            )
-                    }),
-            );
-        let chips = if message.attachments.len() > 1 {
+                                    .text_size(TEXT_XS)
+                                    .text_color(t.text_subtle)
+                                    .child(human_size(attachment.size)),
+                            ),
+                    )
+                    .child(
+                        IconButton::new(("att-open", key), IconName::ExternalLink)
+                            .size(px(24.))
+                            .icon_size(px(13.))
+                            .tooltip(tr(cx, "Open"))
+                            .on_click(move |_, _, cx| {
+                                crate::attachments::open(&open_state, message_id, &open_name, cx)
+                            }),
+                    )
+                    .child(
+                        IconButton::new(("att-save", key), IconName::Download)
+                            .size(px(24.))
+                            .icon_size(px(13.))
+                            .tooltip(tr(cx, "Save"))
+                            .on_click(move |_, _, cx| {
+                                crate::attachments::save(&save_state, message_id, &save_name, cx)
+                            }),
+                    )
+            }));
+        let chips = if attachments.len() > 1 {
             chips.child(
                 Button::new(("att-save-all", message_id as u64))
                     .compact()
                     .icon(IconName::Download)
-                    .label("Save all")
+                    .label(tr(cx, "Save all"))
                     .on_click(move |_, _, cx| {
                         crate::attachments::save_all(&all_state, message_id, cx)
                     }),
@@ -838,10 +824,10 @@ impl ReadingPaneView {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .gap(SPACE_1)
-                .child(self.recipients("To:", &message.to, message, "to", t))
+                .child(self.recipients(translate(language, "To:"), &message.to, message, "to", t))
                 .when(!message.cc.is_empty(), |el| {
                     el.child(div().w(SPACE_2)).child(self.recipients(
-                        "Cc:",
+                        translate(language, "Cc:"),
                         &message.cc,
                         message,
                         "cc",
@@ -935,7 +921,14 @@ impl ReadingPaneView {
             .hover(move |el| el.bg(hover))
             .child(self.message_header(message, true, prefs(cx).language, t))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.viewing = Some(id);
+                // Main-window shortcuts and the ribbon must target the visible reply.
+                match this.source {
+                    PaneSource::Selected => this
+                        .state
+                        .update(cx, |state, cx| state.select_message(Some(id), cx)),
+                    PaneSource::Fixed(_) => this.viewing = Some(id),
+                }
+                this.expanded = false;
                 cx.notify();
             }))
             .into_any_element()
@@ -1200,7 +1193,7 @@ fn web_page(
         html: match colors {
             Some(colors) => html::with_app_colors(&prepared.html, colors),
             None if white => html::on_white(&prepared.html),
-            None => prepared.html,
+            None => html::with_default_font(&prepared.html),
         },
         remote,
         inline,
@@ -1223,16 +1216,13 @@ fn read_thread(store: &Store, message: Message) -> LoadedThread {
     };
     let in_role = role_of(message.folder_id);
     let mut thread: Vec<Message> = store
-        .list_thread(&message.thread_id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|m| {
+        .reading_thread(&message, |m| {
             let role = role_of(m.folder_id);
             m.id == message.id
                 || !matches!(role, Some(FolderRole::Trash | FolderRole::Junk))
                 || role == in_role
         })
-        .collect();
+        .unwrap_or_default();
     thread.reverse();
     if !thread.iter().any(|m| m.id == message.id) {
         thread.insert(0, message.clone());
@@ -1247,6 +1237,7 @@ impl Render for ReadingPaneView {
         if self.viewing_for != id {
             self.viewing_for = id;
             self.viewing = None;
+            self.expanded = false;
         }
         let Some((message, thread, roles)) = id.and_then(|id| self.load_thread(id, cx)) else {
             #[cfg(any(windows, target_os = "macos"))]
@@ -1263,7 +1254,10 @@ impl Render for ReadingPaneView {
             return div()
                 .size_full()
                 .bg(t.background)
-                .child(EmptyState::new(IconName::MailOpen, title).description(description))
+                .child(
+                    EmptyState::new(IconName::MailOpen, tr(cx, title))
+                        .description(tr(cx, description)),
+                )
                 .into_any_element();
         };
         let role_of = |folder_id: Id| roles.get(&folder_id).copied();
@@ -1281,23 +1275,15 @@ impl Render for ReadingPaneView {
         let subject = self.subject_header(&shown, &t, cx);
         // Meeting invitation: Accept / Tentative / Decline (calendar module).
         let invitation = crate::calendar::invitation_bar(&self.state, shown.id, cx);
-        let others: Vec<AnyElement> = thread
-            .iter()
-            .filter(|m| m.id != shown.id)
-            .map(|m| self.other_message(m, &t, cx))
-            .collect();
         let (body, remote) = self.body(&shown, allowed, window, &t, cx);
         // Real attachments only: pictures shown inside the body are not listed again.
         let inline = self.inline_parts(&shown);
-        let listed = Message {
-            attachments: shown
-                .attachments
-                .iter()
-                .filter(|attachment| !inline.contains(&attachment.name))
-                .cloned()
-                .collect(),
-            ..shown.clone()
-        };
+        let listed: Vec<_> = shown
+            .attachments
+            .iter()
+            .filter(|attachment| !inline.contains(&attachment.name))
+            .cloned()
+            .collect();
 
         let header = div()
             .flex()
@@ -1309,38 +1295,51 @@ impl Render for ReadingPaneView {
             .gap(SPACE_3)
             .child(subject)
             .children(invitation)
-            .when(!others.is_empty(), |el| {
+            .when(thread.len() > 1, |el| {
                 el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(SPACE_1)
-                        .text_size(TEXT_XS)
-                        .text_color(t.text_subtle)
-                        .child(Icon::new(IconName::MessagesSquare).size(px(12.)))
-                        .child(format!(
-                            "{} messages in this conversation",
-                            others.len() + 1
-                        )),
+                    div().flex().child(
+                        Button::new("thread-toggle")
+                            .compact()
+                            .ghost()
+                            .icon(if self.expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(
+                                tr(cx, "{} messages in this conversation")
+                                    .replace("{}", &thread.len().to_string()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.expanded = !this.expanded;
+                                cx.notify();
+                            })),
+                    ),
                 )
-                .child(
-                    div()
-                        .id(("conversation", shown.id as u64))
-                        .flex()
-                        .flex_col()
-                        .gap(SPACE_2)
-                        .max_h(px(150.))
-                        .overflow_y_scroll()
-                        .children(others),
-                )
+                .when(self.expanded, |el| {
+                    el.child(
+                        div()
+                            .id(("conversation", shown.id as u64))
+                            .flex()
+                            .flex_col()
+                            .gap(SPACE_2)
+                            .max_h(px(150.))
+                            .overflow_y_scroll()
+                            .children(
+                                thread
+                                    .iter()
+                                    .filter(|m| m.id != shown.id)
+                                    .map(|m| self.other_message(m, &t, cx)),
+                            ),
+                    )
+                })
             })
             .child(self.message_header(&shown, false, prefs(cx).language, &t))
             .when(remote && !allowed, |el| {
                 el.child(self.pictures_bar(shown.id, &shown.from.email, &t, cx))
             })
-            .when(!listed.attachments.is_empty(), |el| {
-                el.child(self.attachments(&listed, &t))
+            .when(!listed.is_empty(), |el| {
+                el.child(self.attachments(shown.id, &listed, &t, cx))
             });
 
         div()

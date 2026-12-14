@@ -394,9 +394,6 @@ mod tests {
         fn status(&mut self, path: &str) -> SyncResult<FolderStatus> {
             self.server.status(path)
         }
-        fn fetch_flags(&mut self, path: &str) -> SyncResult<Vec<(Uid, RemoteFlags)>> {
-            self.server.fetch_flags(path)
-        }
         fn fetch_headers(&mut self, path: &str, uids: &[Uid]) -> SyncResult<Vec<RawMessage>> {
             self.server.fetch_headers(path, uids)
         }

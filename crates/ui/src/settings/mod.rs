@@ -445,7 +445,7 @@ impl SettingsView {
         let state = self.state.clone();
         let language = segmented(
             "language",
-            &[("English", Language::En), ("Français", Language::Fr)],
+            Language::OPTIONS,
             settings.language,
             move |value, _, cx| update_settings(&state, cx, |s| s.language = value),
             cx,

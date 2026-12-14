@@ -152,6 +152,15 @@ pub enum Language {
     #[default]
     En,
     Fr,
+    ZhCn,
+}
+
+impl Language {
+    pub const OPTIONS: &'static [(&'static str, Self)] = &[
+        ("English", Self::En),
+        ("Français", Self::Fr),
+        ("简体中文", Self::ZhCn),
+    ];
 }
 
 /// Every user preference. Missing fields in the stored JSON fall back to defaults,

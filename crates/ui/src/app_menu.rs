@@ -66,6 +66,7 @@ pub fn set_menus(cx: &mut App) {
         Menu::new(match prefs(app).language {
             Language::En => "Edit",
             Language::Fr => "Édition",
+            Language::ZhCn => "编辑",
         })
         .items([
             MenuItem::os_action(t("Undo"), input::Undo, OsAction::Undo),

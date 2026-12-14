@@ -41,13 +41,22 @@ struct Suggestion {
     replacement: String,
 }
 
+// Enter runs the typed query unless the user explicitly picked a completion.
+fn next_suggestion(current: Option<usize>, delta: isize, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let start = current.map_or(if delta > 0 { -1 } else { 0 }, |i| i as isize);
+    Some((start + delta).rem_euclid(count as isize) as usize)
+}
+
 pub struct SearchView {
     state: Entity<AppState>,
     input: Entity<InputState>,
     scope: Scope,
     recent: Vec<String>,
     open: bool,
-    highlighted: usize,
+    highlighted: Option<usize>,
     /// Last query written to `AppState`, to tell our writes from external ones.
     written: String,
     /// Typed text not published yet (see [`SearchView::publish_soon`]).
@@ -67,7 +76,7 @@ impl SearchView {
                     match event {
                         InputEvent::Change => {
                             this.open = true;
-                            this.highlighted = 0;
+                            this.highlighted = None;
                             this.publish_soon(cx);
                         }
                         InputEvent::PressEnter { .. } => this.accept(window, cx),
@@ -89,7 +98,7 @@ impl SearchView {
             scope: Scope::AllMailboxes,
             recent: Vec::new(),
             open: false,
-            highlighted: 0,
+            highlighted: None,
             written: String::new(),
             typing: false,
             _debounce: None,
@@ -101,6 +110,7 @@ impl SearchView {
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
         self.open = true;
+        self.highlighted = None;
         cx.notify();
     }
 
@@ -152,6 +162,10 @@ impl SearchView {
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.state.read(cx).search_query().to_owned();
         if current != self.written {
+            self.typing = false;
+            self._debounce = None;
+            self.highlighted = None;
+            self.open = false;
             self.written = current.clone();
             self.input
                 .update(cx, |input, cx| input.set_value(current, window, cx));
@@ -172,13 +186,14 @@ impl SearchView {
 
     /// Enter: accepts the highlighted suggestion, or runs the query and remembers it.
     fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let suggestions = self.suggestions(cx);
         if self.open
-            && let Some(suggestion) = suggestions.get(self.highlighted)
+            && let Some(index) = self.highlighted
+            && let Some(suggestion) = self.suggestions(cx).get(index)
             && suggestion.replacement.trim() != self.text(cx)
         {
             return self.apply(suggestion.replacement.clone(), window, cx);
         }
+        self.highlighted = None;
         self.remember(self.text(cx));
         self.open = false;
         self.publish(cx);
@@ -188,7 +203,7 @@ impl SearchView {
         let complete = !text.ends_with(':');
         self.input
             .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
-        self.highlighted = 0;
+        self.highlighted = None;
         if complete {
             self.remember(text.trim().to_owned());
         }
@@ -202,7 +217,7 @@ impl SearchView {
             return;
         }
         self.open = true;
-        self.highlighted = (self.highlighted as isize + delta).rem_euclid(count as isize) as usize;
+        self.highlighted = next_suggestion(self.highlighted, delta, count);
         cx.notify();
     }
 
@@ -418,7 +433,7 @@ impl SearchView {
                     .into_iter()
                     .enumerate()
                     .map(|(index, suggestion)| {
-                        let highlighted = index == self.highlighted;
+                        let highlighted = Some(index) == self.highlighted;
                         let replacement = suggestion.replacement.clone();
                         div()
                             .id(("search-suggestion", index as u64))
@@ -492,7 +507,7 @@ impl Render for SearchView {
         } else {
             Vec::new()
         };
-        self.highlighted = self.highlighted.min(suggestions.len().saturating_sub(1));
+        self.highlighted = self.highlighted.filter(|&index| index < suggestions.len());
         let show_scope = self.state.read(cx).module() == Module::Mail;
 
         div()
@@ -542,5 +557,17 @@ impl Render for SearchView {
                     ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_suggestion;
+    #[test]
+    fn arrows_start_at_the_correct_end_and_wrap() {
+        assert_eq!(next_suggestion(None, 1, 3), Some(0));
+        assert_eq!(next_suggestion(None, -1, 3), Some(2));
+        assert_eq!(next_suggestion(Some(2), 1, 3), Some(0));
+        assert_eq!(next_suggestion(Some(0), -1, 0), None);
     }
 }

@@ -68,6 +68,7 @@ const CALENDAR_ARRANGE: Group = group("Arrange", 7, &["day-view", "week-view", "
 
 const MAIL_HOME: &[Group] = &[
     group("New", 10, &["new-mail"]),
+    SYNC,
     group("Delete", 8, &["delete", "archive"]),
     group("Respond", 9, &["reply", "reply-all", "forward"]),
     group("Move", 5, &["move", "rules", "run-rules"]),

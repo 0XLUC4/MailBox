@@ -44,6 +44,7 @@ pub fn weekday_short(language: Language, day: Weekday) -> &'static str {
     match language {
         Language::En => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][index],
         Language::Fr => FR_DAYS_SHORT[index],
+        Language::ZhCn => ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][index],
     }
 }
 
@@ -53,6 +54,15 @@ pub fn weekday_long(language: Language, day: Weekday) -> &'static str {
     match language {
         Language::En => crate::recurrence::weekday_long(day),
         Language::Fr => FR_DAYS_LONG[index],
+        Language::ZhCn => [
+            "星期一",
+            "星期二",
+            "星期三",
+            "星期四",
+            "星期五",
+            "星期六",
+            "星期日",
+        ][index],
     }
 }
 
@@ -64,6 +74,9 @@ pub fn month_short(language: Language, month: u32) -> &'static str {
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ][index],
         Language::Fr => FR_MONTHS_SHORT[index],
+        Language::ZhCn => [
+            "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月",
+        ][index],
     }
 }
 
@@ -72,12 +85,29 @@ pub fn month_long(language: Language, month: u32) -> &'static str {
     match language {
         Language::En => crate::recurrence::month_name(month),
         Language::Fr => FR_MONTHS_LONG[month.clamp(1, 12) as usize - 1],
+        Language::ZhCn => [
+            "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月",
+        ][month.clamp(1, 12) as usize - 1],
     }
 }
 
 /// `pattern` with `%a`, `%A`, `%b` and `%B` replaced by `date`'s names in `language`.
 /// Other specifiers (and `%%`) are left for chrono.
 fn localize_pattern(language: Language, date: &impl Datelike, pattern: &str) -> String {
+    let pattern = if language == Language::ZhCn {
+        match pattern {
+            "%a %d %b %Y, %H:%M" | "%a %-d %b %Y, %H:%M" => "%Y年%b%-d日 %a %H:%M",
+            "%A %d %B %Y, %H:%M" => "%Y年%B%-d日 %A %H:%M",
+            "%B %Y" => "%Y年%B",
+            "%A, %-d %B" => "%B%-d日 %A",
+            "%-d %b" | "%-d %B" => "%b%-d日",
+            "%a %-d %b" | "%a %d %b" => "%b%-d日 %a",
+            "%a %-d %b %Y" => "%Y年%b%-d日 %a",
+            _ => pattern,
+        }
+    } else {
+        pattern
+    };
     let mut out = String::with_capacity(pattern.len() + 16);
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
@@ -144,6 +174,10 @@ mod tests {
         assert_eq!(day.format_in(Language::Fr, "%a %-d %b"), "lun. 16 nov.");
         assert_eq!(day.format_in(Language::Fr, "%-d %B %Y"), "16 novembre 2026");
         assert_eq!(day.format_in(Language::Fr, "%A"), "lundi");
+        assert_eq!(
+            day.format_in(Language::ZhCn, "%a %-d %b %Y"),
+            "2026年11月16日 周一"
+        );
         let august = NaiveDate::from_ymd_opt(2026, 8, 2).unwrap();
         assert_eq!(august.format_in(Language::Fr, "%a %d %b"), "dim. 02 août");
     }

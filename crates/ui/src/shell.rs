@@ -27,7 +27,7 @@ pub const RAIL_WIDTH: Pixels = if cfg!(target_os = "macos") {
 } else {
     crate::theme::RAIL_WIDTH
 };
-/// Rail buttons (modules, updates) and their icons.
+/// Rail buttons (modules) and their icons.
 pub const RAIL_BUTTON_SIZE: Pixels = px(36.);
 pub const RAIL_ICON_SIZE: Pixels = px(18.);
 
@@ -181,7 +181,6 @@ impl Shell {
             })
             .children(Module::MAIN.map(&rail_item))
             .child(div().flex_1())
-            .child(crate::updater::rail_button(&self.updater, cx))
             .child(rail_item(Module::Settings))
     }
 
@@ -226,6 +225,9 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(splash) = self.updater.read(cx).splash(cx) {
+            return splash;
+        }
         // After a dialog opened from a menu closes, the focus is left on an element that no
         // longer exists: take it back so shortcuts (Ctrl+Z, Ctrl+K, Delete...) keep working.
         // Checked once the frame is drawn: a menu that just took the focus is not in the
@@ -314,5 +316,6 @@ impl Render for Shell {
                         ),
                 ),
         )
+        .into_any_element()
     }
 }

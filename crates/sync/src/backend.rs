@@ -62,10 +62,11 @@ impl RemoteFolder {
 }
 
 /// Result of selecting a folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderStatus {
     pub uid_validity: u32,
     pub uid_next: Uid,
+    pub flags: Vec<(Uid, RemoteFlags)>,
 }
 
 /// A fetched message: only the header block, or the full RFC 5322 source.
@@ -88,11 +89,8 @@ pub trait MailBackend: Send {
     /// Selectable folders with their role (virtual folders like Gmail "All Mail" excluded).
     fn list_folders(&mut self) -> SyncResult<Vec<RemoteFolder>>;
 
-    /// UIDVALIDITY / UIDNEXT of a folder.
+    /// UIDVALIDITY, UIDNEXT and flags from a single folder selection.
     fn status(&mut self, path: &str) -> SyncResult<FolderStatus>;
-
-    /// Every UID of the folder with its flags.
-    fn fetch_flags(&mut self, path: &str) -> SyncResult<Vec<(Uid, RemoteFlags)>>;
 
     /// Header blocks only (cheap listing).
     fn fetch_headers(&mut self, path: &str, uids: &[Uid]) -> SyncResult<Vec<RawMessage>>;
@@ -338,16 +336,12 @@ impl MailBackend for MemoryBackend {
         Ok(FolderStatus {
             uid_validity: folder.uid_validity,
             uid_next: folder.uid_next,
+            flags: folder
+                .messages
+                .iter()
+                .map(|(uid, (flags, _))| (*uid, *flags))
+                .collect(),
         })
-    }
-
-    fn fetch_flags(&mut self, path: &str) -> SyncResult<Vec<(Uid, RemoteFlags)>> {
-        let folder = self.folder(path)?;
-        Ok(folder
-            .messages
-            .iter()
-            .map(|(uid, (flags, _))| (*uid, *flags))
-            .collect())
     }
 
     fn fetch_headers(&mut self, path: &str, uids: &[Uid]) -> SyncResult<Vec<RawMessage>> {

@@ -173,7 +173,9 @@ pub fn run_cycle(
     }
 
     let mut folders = backend.list_folders()?;
-    folders.sort_by_key(|folder| (folder.role != FolderRole::Inbox, folder.path.clone()));
+    folders.sort_by(|a, b| {
+        (a.role != FolderRole::Inbox, &a.path).cmp(&(b.role != FolderRole::Inbox, &b.path))
+    });
     emit(SyncEvent::Folders(folders.clone()));
 
     let cutoff = now - Duration::days(i64::from(input.offline_days));
@@ -208,7 +210,7 @@ fn sync_folder(
         cursor = FolderCursor::default();
     }
 
-    let remote: BTreeMap<Uid, RemoteFlags> = backend.fetch_flags(path)?.into_iter().collect();
+    let remote: BTreeMap<Uid, RemoteFlags> = status.flags.into_iter().collect();
 
     let vanished: Vec<Uid> = cursor
         .known

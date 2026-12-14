@@ -334,16 +334,35 @@ fn apply(appearance: Appearance, accent: u32, window: &Window, cx: &mut App) {
     cx.refresh_windows();
 }
 
+// Only hand GPUI installed font names, even when reading arbitrary sender CSS.
+static INSTALLED_FONTS: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
+
+pub(crate) fn mail_font(stack: &str) -> Option<&'static str> {
+    let installed = INSTALLED_FONTS.get()?;
+    stack.split(',').take(12).find_map(|name| {
+        let name = name.trim().trim_matches(['\'', '"']);
+        installed
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    })
+}
+
 /// The installed UI and monospace families, looked up once (listing fonts is slow on macOS).
 /// gpui panics on a family it cannot find, so only installed names are returned.
 fn fonts(cx: &App) -> &'static (Option<SharedString>, Option<SharedString>) {
     static FONTS: OnceLock<(Option<SharedString>, Option<SharedString>)> = OnceLock::new();
     FONTS.get_or_init(|| {
-        let installed = cx.text_system().all_font_names();
+        let installed = INSTALLED_FONTS.get_or_init(|| {
+            cx.text_system()
+                .all_font_names()
+                .into_iter()
+                .map(|name| (name.to_ascii_lowercase(), name))
+                .collect()
+        });
         let first_installed = |candidates: &[&str]| {
             candidates
                 .iter()
-                .find(|candidate| installed.iter().any(|name| name == *candidate))
+                .find(|candidate| installed.contains_key(&candidate.to_ascii_lowercase()))
                 .map(|family| SharedString::from(*family))
         };
         (first_installed(UI_FONTS), first_installed(MONO_FONTS))
