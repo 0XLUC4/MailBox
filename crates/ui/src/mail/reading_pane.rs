@@ -1,7 +1,7 @@
 //! Reading pane: action bar, subject, the other messages of the conversation (collapsed, click to
 //! show one), then the shown message: header, attachments and its body filling the rest. HTML
 //! bodies are shown exactly as sent by the system web engine on Windows (see `webview`), plain
-//! text and other platforms use our renderer. Remote pictures stay blocked until "Show pictures".
+//! text and other platforms use our renderer. Remote pictures follow the Mail privacy setting.
 
 use crate::settings::{i18n::translate, prefs, tr};
 use mailbox_core::dates::LocalizedFormat;
@@ -68,6 +68,8 @@ pub struct ReadingPaneView {
     viewing_for: Option<Id>,
     expanded: bool,
     thread_cache: Option<ThreadCache>,
+    /// Available CSS viewport, excluding the reader padding.
+    body_width: u16,
     /// Parsed bodies by message id, with the body length used to detect edits.
     bodies: HashMap<Id, (usize, Rc<Vec<Block>>)>,
     /// Attachments an HTML body shows inline (`cid:`), by message id (with the body length):
@@ -171,6 +173,7 @@ impl ReadingPaneView {
             viewing_for: None,
             expanded: false,
             thread_cache: None,
+            body_width: 1024,
             bodies: HashMap::new(),
             inline_parts: HashMap::new(),
             #[cfg(any(windows, target_os = "macos"))]
@@ -232,7 +235,7 @@ impl ReadingPaneView {
             return blocks.clone();
         }
         let mut blocks = match &message.body_html {
-            Some(body) if !body.trim().is_empty() => html::parse(body),
+            Some(body) if !body.trim().is_empty() => html::parse_at_width(body, self.body_width),
             _ => html::parse_plain(&message.body_text),
         };
         crate::attachments::resolve_inline_images(message, &mut blocks);
@@ -246,6 +249,7 @@ impl ReadingPaneView {
         &self,
         message: &Message,
         in_role: Option<FolderRole>,
+        reload: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let id = message.id;
@@ -395,6 +399,18 @@ impl ReadingPaneView {
             .child(div().flex_1())
             .when(cfg!(any(windows, target_os = "macos")), |el| {
                 el.child(self.zoom_control(cx))
+            })
+            .when(reload, |el| {
+                el.child(
+                    IconButton::new("reload-pictures", IconName::RefreshCw)
+                        .tooltip(tr(cx, "Reload pictures"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some((_, blocks)) = this.bodies.get(&id) {
+                                html::reload_pictures(blocks, cx);
+                                cx.notify();
+                            }
+                        })),
+                )
             })
             .when(show_popout, |el| {
                 el.child(
@@ -1051,7 +1067,9 @@ impl ReadingPaneView {
         if let Some(web) = &self.web {
             web.set_visible(false);
         }
-        let _ = (window, cx);
+        let _ = window;
+        let pane = cx.weak_entity();
+        let previous = self.body_width;
 
         let blocks = self.blocks(message);
         let link_state = self.state.clone();
@@ -1060,6 +1078,18 @@ impl ReadingPaneView {
             show_images: allowed,
             on_link: Rc::new(move |href, window, cx| ops::open_link(&link_state, href, window, cx)),
         };
+        let width = html::column_width(&blocks);
+        let column = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w_full()
+            .when_some(width, |el, w| el.max_w(px(f32::from(w))).mx_auto())
+            .children(html::render_body(
+                &format!("body-{}", message.id),
+                &blocks,
+                &ctx,
+            ));
         let body = div()
             .id(("reading-body", message.id as u64))
             .flex()
@@ -1069,13 +1099,29 @@ impl ReadingPaneView {
             .overflow_y_scroll()
             .px(SPACE_6)
             .pb(SPACE_4)
-            .gap(SPACE_3)
             .text_color(t.text)
-            .children(html::render_blocks(
-                &format!("body-{}", message.id),
-                &blocks,
-                &ctx,
-            ));
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let width = f32::from(bounds.size.width).round() as u16;
+                        if width > 0 && width != previous {
+                            window.on_next_frame(move |_, cx| {
+                                let _ = pane.update(cx, |pane, cx| {
+                                    if pane.body_width != width {
+                                        pane.body_width = width;
+                                        pane.bodies.clear();
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    },
+                )
+                .w_full()
+                .h(px(0.)),
+            )
+            .child(column);
         (body.into_any_element(), html::has_remote_images(&blocks))
     }
 
@@ -1268,14 +1314,20 @@ impl Render for ReadingPaneView {
             .cloned()
             .unwrap_or(message);
         let shown_role = role_of(shown.folder_id);
-        let allowed =
-            self.show_pictures.contains(&shown.id) || self.sender_allowed(&shown.from.email, cx);
+        let allowed = !prefs(cx).block_remote_images
+            || self.show_pictures.contains(&shown.id)
+            || self.sender_allowed(&shown.from.email, cx);
 
-        let action_bar = self.action_bar(&shown, shown_role, cx);
         let subject = self.subject_header(&shown, &t, cx);
         // Meeting invitation: Accept / Tentative / Decline (calendar module).
         let invitation = crate::calendar::invitation_bar(&self.state, shown.id, cx);
         let (body, remote) = self.body(&shown, allowed, window, &t, cx);
+        let action_bar = self.action_bar(
+            &shown,
+            shown_role,
+            remote && allowed && self.bodies.contains_key(&shown.id),
+            cx,
+        );
         // Real attachments only: pictures shown inside the body are not listed again.
         let inline = self.inline_parts(&shown);
         let listed: Vec<_> = shown

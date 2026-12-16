@@ -768,15 +768,15 @@ More details."
 
     #[test]
     fn recognizes_cargo_builds() {
-        assert!(is_dev_build(Path::new(
-            r"C:\src\mailbox\target\debug\mailbox.exe"
-        )));
-        assert!(is_dev_build(Path::new(
-            r"C:\src\target-update\release\mailbox.exe"
-        )));
-        assert!(is_dev_build(Path::new("/src/target/release/mailbox")));
-        assert!(!is_dev_build(Path::new(r"C:\Apps\Mailbox\mailbox.exe")));
-        assert!(!is_dev_build(Path::new(r"C:\Users\me\release\mailbox.exe")));
+        // Build paths using the host's separator so Unix tests exercise
+        // directory components too, including the negative cases.
+        let exe = std::env::consts::EXE_SUFFIX;
+        let check = |dir: &str| is_dev_build(&Path::new(dir).join(format!("mailbox{exe}")));
+        assert!(check("src/mailbox/target/debug"));
+        assert!(check("src/target-update/release"));
+        assert!(check("/src/target/release"));
+        assert!(!check("Apps/Mailbox"));
+        assert!(!check("Users/me/release"));
         assert!(!is_dev_build(Path::new("mailbox.exe")));
     }
 

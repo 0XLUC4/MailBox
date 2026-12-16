@@ -214,6 +214,12 @@ const FR: &[(&str, &str)] = &[
         "Group messages by conversation",
         "Regrouper les messages par conversation",
     ),
+    ("Reload pictures", "Recharger les images"),
+    ("Block remote pictures", "Bloquer les images distantes"),
+    (
+        "Loading pictures can tell senders when you open a message.",
+        "Le chargement des images peut indiquer aux expéditeurs quand vous ouvrez un message.",
+    ),
     ("Mark as read when opened", "Marquer comme lu à l'ouverture"),
     ("Immediately", "Immédiatement"),
     ("After 5 s", "Après 5 s"),

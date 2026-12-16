@@ -271,11 +271,30 @@ impl SettingsView {
             move |value, _, cx| update_settings(&state, cx, |s| s.mark_read_after_secs = value),
             cx,
         );
+        let state = self.state.clone();
+        let block_images = Switch::new("block-remote-images")
+            .checked(settings.block_remote_images)
+            .on_click(move |checked, _, cx| {
+                update_settings(&state, cx, |s| s.block_remote_images = *checked)
+            });
         let signatures = Button::new("signatures")
             .icon(IconName::Pencil)
             .label(tr(cx, "Edit"))
             .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSignatures), cx));
         vec![
+            setting_row(
+                tr(cx, "Block remote pictures"),
+                Some(
+                    tr(
+                        cx,
+                        "Loading pictures can tell senders when you open a message.",
+                    )
+                    .into(),
+                ),
+                block_images,
+                cx,
+            )
+            .into_any_element(),
             setting_row(tr(cx, "Reading pane"), None, pane, cx).into_any_element(),
             setting_row(
                 tr(cx, "Conversations"),

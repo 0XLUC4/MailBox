@@ -2,7 +2,7 @@
 
 ## gpui-pre-windows 0.3.11
 
-GPUI's Windows backend, unchanged except three edits in `src/directx_renderer.rs`:
+GPUI's Windows backend includes three edits in `src/directx_renderer.rs`.
 
 1. `DirectComposition::new`: the DirectComposition target is created with `topmost = false`.
 2. `shader_resources::build_shader_blob` (debug builds only): the HLSL sources are embedded with
@@ -22,4 +22,7 @@ covers child windows, so the app used to turn DirectComposition off
 On NVIDIA RTX 50 drivers (616+) that path flashes white on redraws (multi-plane overlay). With a
 non-topmost target, DirectComposition stays on and child windows show above the app's visual.
 
-To update: copy the new version from the cargo registry and re-apply the three changes.
+In `src/window.rs`, windows requesting a visible native title bar also set `WS_CAPTION`
+so Windows draws its standard caption buttons.
+
+When updating from the cargo registry, re-apply all four changes.

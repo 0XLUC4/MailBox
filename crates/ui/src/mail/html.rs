@@ -11,11 +11,11 @@ mod native_css;
 use std::rc::Rc;
 
 use gpui::component::tooltip::Tooltip;
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
-use crate::components::{Icon, IconName};
 use crate::theme::{
-    ICON_SIZE_SM, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, TEXT_LG, TEXT_MD, TEXT_SM, TEXT_XL, Theme,
+    RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, TEXT_LG, TEXT_MD, TEXT_SM, TEXT_XL, Theme,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -53,14 +53,31 @@ pub enum Block {
     Heading(u8, Vec<Span>),
     List(Vec<ListItem>),
     Quote(Vec<Block>),
+    Panel(Panel, Vec<Block>),
     /// Rows of cells; each cell holds blocks.
     Table(Vec<Vec<Vec<Block>>>),
     Preformatted(String),
     Image {
         src: String,
         alt: String,
+        link: Option<String>,
+        layout: ImageLayout,
     },
     Rule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Panel(native_css::Style);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImageLayout {
+    cover: bool,
+    round: bool,
+    inset: u8,
+    height: Option<u16>,
+    width: Option<u16>,
+    align: Option<&'static str>,
+    background: Option<u32>,
 }
 
 /// The sender's own HTML, if any: `None` for an empty body or for plain text the MIME parser
@@ -97,11 +114,37 @@ pub fn is_remote(src: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//")
 }
 
+fn remote_url(src: &str) -> String {
+    if src.starts_with("//") {
+        format!("https:{src}")
+    } else {
+        src.to_owned()
+    }
+}
+
+/// Evict the same resources used by GPUI's image loader, including failed requests.
+pub fn reload_pictures(blocks: &[Block], cx: &mut App) {
+    for block in blocks {
+        match block {
+            Block::Image { src, .. } if is_remote(src) => {
+                ImageSource::from(remote_url(src)).remove_asset(cx)
+            }
+            Block::Quote(inner) | Block::Panel(_, inner) => reload_pictures(inner, cx),
+            Block::Table(rows) => {
+                for cell in rows.iter().flatten() {
+                    reload_pictures(cell, cx)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Whether any block references a remote image (shows the "Show pictures" bar).
 pub fn has_remote_images(blocks: &[Block]) -> bool {
     blocks.iter().any(|block| match block {
         Block::Image { src, .. } => is_remote(src),
-        Block::Quote(inner) => has_remote_images(inner),
+        Block::Quote(inner) | Block::Panel(_, inner) => has_remote_images(inner),
         Block::Table(rows) => rows.iter().flatten().any(|cell| has_remote_images(cell)),
         _ => false,
     })
@@ -238,6 +281,34 @@ fn parse_attrs(inner: &str) -> Vec<(String, String)> {
     attrs
 }
 
+/// Extract one background URL without evaluating CSS or fetching during parsing.
+fn background_src(style: &str) -> Option<&str> {
+    for decl in native_css::declarations(style) {
+        let Some((name, value)) = decl.split_once(':') else {
+            continue;
+        };
+        if !matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "background" | "background-image"
+        ) {
+            continue;
+        }
+        let value = value.trim();
+        let Some(start) = value.to_ascii_lowercase().find("url(") else {
+            continue;
+        };
+        let rest = value[start + 4..].trim_start();
+        let src = match rest.chars().next()? {
+            quote @ ('\'' | '"') => rest[1..].split_once(quote)?.0,
+            _ => rest.split_once(')')?.0.trim(),
+        };
+        if is_remote(src) || src.starts_with("cid:") {
+            return Some(src);
+        }
+    }
+    None
+}
+
 fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
     attrs
         .iter()
@@ -327,6 +398,7 @@ fn safe_link(href: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameKind {
     Root,
+    Container(Panel),
     Quote,
     Cell,
 }
@@ -346,6 +418,9 @@ struct ListState {
 }
 
 struct TableState {
+    presentation: bool,
+    style: native_css::Style,
+    cell_style: native_css::Style,
     rows: Vec<Vec<Vec<Block>>>,
     /// Frame depth of the open cell, if any.
     cell_depth: Option<usize>,
@@ -356,6 +431,7 @@ struct TableState {
 #[derive(Default)]
 struct Builder {
     frames: Vec<Frame>,
+    divs: Vec<Option<usize>>,
     inline: Vec<Span>,
     heading: Option<u8>,
     css: native_css::Style,
@@ -410,7 +486,21 @@ impl Builder {
 
     fn style(&self) -> SpanStyle {
         SpanStyle {
-            css: self.css,
+            css: if matches!(self.frames.last().map(|f| f.kind), Some(FrameKind::Container(Panel(style))) if style==self.css)
+                || self
+                    .tables
+                    .last()
+                    .is_some_and(|table| table.presentation && table.cell_style == self.css)
+            {
+                native_css::Style {
+                    paints_background: false,
+                    padding: [0; 4],
+                    margin: [0; 4],
+                    ..self.css
+                }
+            } else {
+                self.css
+            },
             bold: self.bold > 0 || self.heading.is_some(),
             italic: self.italic > 0,
             underline: self.underline > 0,
@@ -574,6 +664,17 @@ impl Builder {
             .unwrap_or_default()
     }
 
+    fn finish_container(&mut self) {
+        let kind = self.frame().kind;
+        let blocks = self.pop_frame();
+        if !blocks.is_empty() {
+            self.push_block(match kind {
+                FrameKind::Container(panel) => Block::Panel(panel, blocks),
+                _ => Block::Quote(blocks),
+            });
+        }
+    }
+
     fn close_quote(&mut self) {
         if self
             .frames
@@ -581,10 +682,7 @@ impl Builder {
             .is_some_and(|frame| frame.kind == FrameKind::Quote)
         {
             self.flush();
-            let blocks = self.pop_frame();
-            if !blocks.is_empty() {
-                self.push_block(Block::Quote(blocks));
-            }
+            self.finish_container();
         }
     }
 
@@ -632,16 +730,26 @@ impl Builder {
         };
         self.flush();
         while self.frames.len() > depth + 1 {
-            let blocks = self.pop_frame();
-            if !blocks.is_empty() {
-                self.push_block(Block::Quote(blocks));
-            }
+            self.finish_container();
         }
         let blocks = self.pop_frame();
         if let Some(table) = self.tables.last_mut() {
             table.cell_depth = None;
+            let blocks = if table.presentation
+                && (!blocks.is_empty()
+                    || table.cell_style.width.is_some()
+                    || table.cell_style.height.is_some())
+            {
+                vec![Block::Panel(Panel(table.cell_style), blocks)]
+            } else {
+                blocks
+            };
             // A spanning cell is followed by blank cells so later columns stay aligned.
-            let filler = if blocks.is_empty() { 0 } else { table.span - 1 };
+            let filler = if blocks.is_empty() || table.presentation {
+                0
+            } else {
+                table.span - 1
+            };
             let cells = std::iter::once(blocks)
                 .chain((0..filler).map(|_| vec![Block::Paragraph(Vec::new())]));
             match table.rows.last_mut() {
@@ -661,6 +769,7 @@ impl Builder {
         let depth = self.frames.len() - 1;
         if let Some(table) = self.tables.last_mut() {
             table.cell_depth = Some(depth);
+            table.cell_style = self.css;
             table.span = span;
         }
     }
@@ -668,7 +777,7 @@ impl Builder {
     fn close_table(&mut self) {
         self.close_cell();
         self.flush();
-        let Some(table) = self.tables.pop() else {
+        let Some(mut table) = self.tables.pop() else {
             return;
         };
         let rows: Vec<Vec<Vec<Block>>> = table
@@ -681,22 +790,129 @@ impl Builder {
             })
             .filter(|row| !row.is_empty())
             .collect();
-        // Layout tables (one cell per row) are common in HTML mail: flatten them.
-        if rows.iter().all(|row| row.len() <= 1) {
-            for block in rows.into_iter().flatten().flatten() {
+        // A fixed-width photo grid may be wider than its table's declared
+        // width. HTML table widths are minimums when cells have intrinsic sizes.
+        if table.presentation {
+            for row in &rows {
+                let mut pixels = 0u16;
+                for cell in row {
+                    if let [Block::Panel(_, children)] = cell.as_slice()
+                        && let Some(Block::Image { layout, .. }) = children.first()
+                        && layout.cover
+                    {
+                        pixels = pixels
+                            .saturating_add(layout.width.unwrap_or(0))
+                            .saturating_add(2 * u16::from(layout.inset));
+                    }
+                }
+                if (320..=1600).contains(&pixels) && table.style.width.is_some_and(|w| w < pixels) {
+                    table.style.width = Some(pixels);
+                    table.style.max_width = Some(pixels);
+                }
+            }
+        }
+        let mut content = if rows.iter().all(|row| row.len() <= 1) {
+            rows.into_iter().flatten().flatten().collect::<Vec<_>>()
+        } else {
+            vec![Block::Table(rows)]
+        };
+        // Preserve the overlaid marker when a portrait spans two rows.
+        if let [Block::Panel(first, portrait), Block::Panel(_, second)] = content.as_mut_slice()
+            && first.0.spans_rows
+            && let [Block::Panel(marker, empty)] = second.as_slice()
+            && empty.is_empty()
+            && marker.0.float_right
+            && marker.0.radius == u8::MAX
+        {
+            portrait.append(second);
+            content.pop();
+        }
+        if table.presentation && !content.is_empty() {
+            if let Some(width) = table.style.width
+                && width >= 320
+                && let Some(inner) = body_width(&content)
+                && inner > width
+            {
+                table.style.width = Some(inner);
+                table.style.max_width = Some(inner);
+            }
+            // The outer cell places a compact table. Its own cell alignment
+            // only controls the text within the button.
+            if let Some(align) = table.style.table_align
+                && let [Block::Panel(cell, children)] = content.as_mut_slice()
+                && matches!(children.as_slice(),[Block::Paragraph(spans)] if spans.first().is_some_and(|s|s.style.css.inline_block))
+            {
+                cell.0.align = Some(align);
+            }
+            self.push_block(Block::Panel(Panel(table.style), content));
+        } else {
+            for block in content {
                 self.push_block(block);
             }
-        } else {
-            self.push_block(Block::Table(rows));
         }
     }
 
     fn open(&mut self, name: &str, attrs: &[(String, String)]) {
+        if name == "div" {
+            // Keep the box around all of its children, including nested tables.
+            // Plain wrappers remain transparent to lists and paragraph layout.
+            let style = self.css;
+            let wrap = self.frames.len() < 32
+                && !style.inline_block
+                && !(style.width.is_some() && style.height.is_some())
+                && (style.padding != [0; 4]
+                    || style.margin != [0; 4]
+                    || style.border.is_some()
+                    || style.width.is_some()
+                    || style.radius > 0);
+            if wrap {
+                self.flush();
+                self.push_frame(FrameKind::Container(Panel(style)));
+            }
+            self.divs.push(wrap.then_some(self.frames.len()));
+        }
         match name {
+            "span" if self.css.block => self.flush(),
             "br" => self.line_break(),
             "hr" => {
                 self.flush();
                 self.push_block(Block::Rule);
+            }
+            "div"
+                if self.css.width.is_some_and(|w| w > 1)
+                    && self.css.height.is_some_and(|h| h > 1) =>
+            {
+                self.flush();
+                let style = attr(attrs, "style").unwrap_or_default();
+                if let Some(src) = background_src(style) {
+                    self.push_block(Block::Image {
+                        src: src.to_owned(),
+                        alt: String::new(),
+                        link: self.links.iter().rev().flatten().next().cloned(),
+                        layout: ImageLayout {
+                            cover: true,
+                            round: self.css.radius == u8::MAX,
+                            inset: self.css.margin[0],
+                            width: self.css.width.map(|w| {
+                                w.saturating_add(
+                                    u16::from(self.css.padding[1]) + u16::from(self.css.padding[3]),
+                                )
+                            }),
+                            height: self.css.height.map(|h| {
+                                h.saturating_add(
+                                    u16::from(self.css.padding[0]) + u16::from(self.css.padding[2]),
+                                )
+                            }),
+                            align: self.css.align,
+                            background: self.css.background,
+                        },
+                    });
+                } else if self.css.radius == u8::MAX
+                    && self.css.paints_background
+                    && self.css.float_right
+                {
+                    self.push_block(Block::Panel(Panel(self.css), Vec::new()));
+                }
             }
             "img" => {
                 let tiny = ["width", "height"]
@@ -706,7 +922,19 @@ impl Builder {
                 if !tiny && !src.is_empty() {
                     self.flush();
                     let alt = attr(attrs, "alt").unwrap_or_default().trim().to_owned();
-                    self.push_block(Block::Image { src, alt });
+                    self.push_block(Block::Image {
+                        src,
+                        alt,
+                        link: self.links.last().cloned().flatten(),
+                        layout: ImageLayout {
+                            height: self.css.height,
+                            round: self.css.radius == u8::MAX,
+                            width: self.css.width,
+                            align: self.css.align,
+                            background: self.css.background,
+                            ..Default::default()
+                        },
+                    });
                 }
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -737,6 +965,15 @@ impl Builder {
             "table" => {
                 self.flush();
                 self.tables.push(TableState {
+                    presentation: (attr(attrs, "role") == Some("presentation")
+                        || (attr(attrs, "role").is_none()
+                            && attr(attrs, "border").is_none_or(|v| v == "0")
+                            && ["cellspacing", "cellpadding"]
+                                .iter()
+                                .all(|key| attr(attrs, key) == Some("0"))))
+                        && self.tables.len() < 24,
+                    style: self.css,
+                    cell_style: Default::default(),
                     rows: Vec::new(),
                     cell_depth: None,
                     span: 1,
@@ -770,6 +1007,15 @@ impl Builder {
 
     fn close(&mut self, name: &str) {
         match name {
+            "span" if self.css.block => self.flush(),
+            "div" => {
+                self.flush();
+                if self.divs.pop().flatten() == Some(self.frames.len())
+                    && matches!(self.frame().kind, FrameKind::Container(_))
+                {
+                    self.finish_container();
+                }
+            }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.flush();
                 self.heading = None;
@@ -815,10 +1061,7 @@ impl Builder {
         }
         while self.frames.len() > 1 {
             self.flush();
-            let blocks = self.pop_frame();
-            if !blocks.is_empty() {
-                self.push_block(Block::Quote(blocks));
-            }
+            self.finish_container();
         }
         self.flush();
         self.frames
@@ -844,6 +1087,9 @@ fn is_hidden(attrs: &[(String, String)]) -> bool {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .to_ascii_lowercase();
+    if style.contains("color:transparent") && style.contains("font-size:1px") {
+        return true;
+    }
     style.split(';').any(|rule| {
         rule.starts_with("display:none")
             || rule.starts_with("mso-hide:all")
@@ -853,11 +1099,15 @@ fn is_hidden(attrs: &[(String, String)]) -> bool {
 
 /// Parses an HTML mail body into display blocks.
 pub fn parse(html: &str) -> Vec<Block> {
+    parse_at_width(html, 1024)
+}
+
+pub fn parse_at_width(html: &str, width: u16) -> Vec<Block> {
     let mut builder = Builder::new();
     // Hidden element being skipped: its name and how many of the same are open inside it.
     let mut hidden: Option<(String, usize)> = None;
     let tokens = tokenize(html);
-    let css = native_css::embedded(html);
+    let css = native_css::screen_rules(&native_css::embedded(html), width);
     let mut cascade = native_css::Cascade::new(&css);
     for token in &tokens {
         if let Some((name, depth)) = hidden.as_mut() {
@@ -1157,6 +1407,7 @@ pub fn to_text(blocks: &[Block]) -> String {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
+            Block::Panel(_, inner) => parts.push(to_text(inner)),
             Block::Quote(inner) => parts.push(
                 to_text(inner)
                     .lines()
@@ -1200,9 +1451,310 @@ pub struct RenderContext {
     pub on_link: LinkHandler,
 }
 
+// Presentation tables apply their widths at the owning panel. Only flattened
+// layouts need a single column width inferred from the text.
+pub fn column_width(blocks: &[Block]) -> Option<u16> {
+    if let [Block::Panel(panel, inner)] = blocks
+        && panel.0.shrink_wrap
+    {
+        return body_width(inner);
+    }
+    if blocks.iter().any(|b| matches!(b, Block::Panel(..))) {
+        None
+    } else {
+        body_width(blocks)
+    }
+}
+
+pub fn body_width(blocks: &[Block]) -> Option<u16> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Panel(panel, inner) => panel.0.max_width.max(body_width(inner)),
+            Block::Table(rows) => rows
+                .iter()
+                .filter_map(|row| {
+                    let mut widest = None;
+                    let mut gutters = 0u16;
+                    for cell in row {
+                        if let [Block::Panel(panel, empty)] = cell.as_slice()
+                            && empty.is_empty()
+                        {
+                            gutters = gutters.saturating_add(panel.0.width.unwrap_or(0));
+                        } else {
+                            widest = widest.max(body_width(cell));
+                        }
+                    }
+                    widest.map(|w| w.saturating_add(gutters).min(1600))
+                })
+                .max(),
+            Block::Paragraph(spans) | Block::Heading(_, spans) => {
+                spans.first()?.style.css.max_width
+            }
+            _ => None,
+        })
+        .max()
+}
+
+fn background(block: &Block) -> Option<u32> {
+    match block {
+        Block::Paragraph(spans) | Block::Heading(_, spans) => spans.first()?.style.css.background,
+        Block::Image { layout, .. } => layout.background,
+        Block::Table(rows) => rows.first()?.first()?.first().and_then(background),
+        _ => None,
+    }
+}
+
+/// Keep each run of matching backgrounds continuous through the gaps between blocks.
+pub fn render_body(prefix: &str, blocks: &[Block], ctx: &RenderContext) -> Vec<AnyElement> {
+    blocks
+        .chunk_by(|a, b| background(a) == background(b))
+        .enumerate()
+        .map(|(index, group)| {
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(SPACE_3)
+                .when_some(background(&group[0]), |el, color| {
+                    let bg = crate::theme::hex(color);
+                    el.bg(bg).text_color(crate::theme::text_on(bg)).p(px(20.))
+                })
+                .children(render_blocks(&child_id(prefix, index), group, ctx))
+                .into_any_element()
+        })
+        .collect()
+}
+
+fn picture(
+    image: Img,
+    layout: ImageLayout,
+    id: ElementId,
+    link: Option<&str>,
+    ctx: &RenderContext,
+) -> AnyElement {
+    let image = image
+        .max_w_full()
+        .when(layout.cover, |el| {
+            let ratio =
+                f32::from(layout.width.unwrap_or(1)) / f32::from(layout.height.unwrap_or(1).max(1));
+            el.aspect_ratio(ratio).object_fit(ObjectFit::Cover)
+        })
+        .when(layout.round, |el| el.rounded_full())
+        .when_some(
+            layout
+                .height
+                .filter(|_| layout.width.is_none() || layout.cover),
+            |el, h| el.h(px(f32::from(h))),
+        )
+        .when_some(layout.width, |el, w| el.w(px(f32::from(w))));
+    let image = if let Some(href) = link {
+        let href = SharedString::from(href.to_owned());
+        let tooltip = href.clone();
+        let open = ctx.on_link.clone();
+        div()
+            .id(id)
+            .flex()
+            .max_w_full()
+            .cursor_pointer()
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .on_click(move |_, window, cx| open(&href, window, cx))
+            .child(image)
+            .into_any_element()
+    } else {
+        image.into_any_element()
+    };
+    div()
+        .flex()
+        .w_full()
+        .when(layout.cover, |el| el.p(px(f32::from(layout.inset))))
+        .when(layout.align == Some("center"), |el| el.justify_center())
+        .when(layout.align == Some("right"), |el| el.justify_end())
+        .child(image)
+        .into_any_element()
+}
+
+fn box_spacing(el: Div, style: native_css::Style) -> Div {
+    let [top, right, bottom, left] = style.padding.map(|n| px(f32::from(n)));
+    let [mt, mr, mb, ml] = style.margin.map(|n| px(f32::from(n)));
+    el.pt(top)
+        .pr(right)
+        .pb(bottom)
+        .pl(left)
+        .mt(mt)
+        .mr(mr)
+        .mb(mb)
+        .ml(ml)
+}
+
+// A photo-only cell needs its intrinsic width, leaving the rest to the
+// neighbouring text. Cover photos remain flexible in multi-column grids.
+fn photo_width(cell: &[Block]) -> Option<u16> {
+    let [Block::Panel(panel, children)] = cell else {
+        return None;
+    };
+    let [Block::Image { layout, .. }] = children.as_slice() else {
+        return None;
+    };
+    if layout.cover {
+        return None;
+    }
+    let width = layout.width.filter(|w| *w <= 192)?;
+    Some(width + u16::from(panel.0.padding[1]) + u16::from(panel.0.padding[3]))
+}
+
+// Some templates put the button background on a table cell, others on
+// the link itself. Only compact a rounded, single-target action.
+fn compact_button(spans: &[Span], outer: Option<native_css::Style>) -> Option<native_css::Style> {
+    let first = spans.first()?;
+    let href = first.link.as_ref()?;
+    let mut css = first.style.css;
+    let surface = outer.unwrap_or(css);
+    if !surface.paints_background
+        || surface.radius == 0
+        || css.size.unwrap_or_default() <= 20
+        || !spans.iter().all(|span| span.link.as_ref() == Some(href))
+    {
+        return None;
+    }
+    css.size = Some(16);
+    css.line_height = Some(22);
+    css.padding = [10, 22, 10, 22];
+    css.width = None;
+    css.inline_block = true;
+    css.no_decoration = true;
+    css.align = Some("center");
+    css.radius = surface.radius.min(21);
+    css.background = surface.background;
+    css.paints_background = true;
+    Some(css)
+}
+
+fn render_panel(path: &str, panel: Panel, children: &[Block], ctx: &RenderContext) -> AnyElement {
+    let style = panel.0;
+    if style.paints_background && style.radius > 0 {
+        let mut content = children;
+        while let [Block::Panel(_, inner)] = content {
+            content = inner;
+        }
+        if let [Block::Paragraph(label)] = content
+            && let Some(css) = compact_button(label, Some(style))
+        {
+            let mut spans = label.clone();
+            spans[0].style.css = css;
+            return render_spans(
+                ElementId::Name(path.to_owned().into()),
+                &spans,
+                TEXT_MD,
+                ctx,
+            );
+        }
+    }
+    // A button with its own compact layout needs the parent to keep
+    // the available width so the label can centre itself.
+    let compact = style.inline_flex
+        || match children {
+            [Block::Paragraph(spans)] if compact_button(spans, None).is_none() => {
+                spans.first().is_some_and(|s| s.style.css.inline_block)
+                    || (style.radius > 0 && style.size.is_some_and(|n| n <= 12))
+            }
+            _ => false,
+        };
+    let mut el = box_spacing(div().flex().flex_col().min_w(px(0.)).max_w_full(), style)
+        .when_some(
+            style.background.filter(|_| style.paints_background),
+            |el, c| {
+                let bg = crate::theme::hex(c);
+                el.bg(bg).text_color(crate::theme::text_on(bg))
+            },
+        )
+        .when_some(style.border, |el, c| {
+            el.border_1().border_color(crate::theme::hex(c))
+        })
+        .when(style.radius > 0, |el| {
+            el.rounded(px(f32::from(style.radius))).overflow_hidden()
+        });
+    // Inline badges and small icons share a line with their label.
+    if let [a, b] = children
+        && let (Block::Paragraph(_), Block::Image { layout, .. })
+        | (Block::Image { layout, .. }, Block::Paragraph(_)) = (a, b)
+        && layout.height.is_some_and(|h| h <= 18)
+    {
+        let mut items = render_blocks(path, children, ctx);
+        if matches!(b, Block::Image { .. }) {
+            items.reverse();
+        }
+        let icon = items.remove(0);
+        let text = items.remove(0);
+        let icon = div()
+            .flex_shrink_0()
+            .w(px(f32::from(layout.width.or(layout.height).unwrap_or(16))))
+            .child(icon);
+        let mut row = el.flex_row().items_center().gap(px(4.));
+        row = if matches!(a, Block::Image { .. }) {
+            row.child(icon).child(text)
+        } else {
+            row.child(text).child(icon)
+        };
+        return row.into_any_element();
+    }
+    if style.spans_rows {
+        el = el.relative();
+    }
+    if style.float_right {
+        el = el
+            .self_end()
+            .when_some(style.width, |el, w| el.w(px(f32::from(w))));
+    }
+    if style.radius == u8::MAX && children.is_empty() {
+        el = el.absolute().top(px(0.)).right(px(0.)).rounded_full();
+    }
+    if !children.is_empty()
+        && let Some(h) = style.height
+    {
+        el = el.min_h(px(f32::from(h.min(200)))).justify_center();
+    }
+    if children.is_empty() {
+        el = el.h(px(f32::from(style.height.unwrap_or(0).min(96))));
+    }
+    if compact {
+        el = match style.align {
+            Some("center") => el.self_center(),
+            Some("right") => el.self_end(),
+            _ => el.self_start(),
+        };
+    } else if let Some(width) = style.width.filter(|w| *w >= 320) {
+        el = el.w_full().max_w(px(f32::from(width))).mx_auto();
+    }
+    // A small foreground icon in a photo cell sits over the background.
+    if let [
+        Block::Image { layout: back, .. },
+        Block::Image { layout: badge, .. },
+    ] = children
+        && back.cover
+        && badge.width.is_some_and(|w| w <= 48)
+    {
+        return el
+            .relative()
+            .children(render_blocks(path, &children[..1], ctx))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(4.))
+                    .children(render_blocks(&format!("{path}.badge"), &children[1..], ctx)),
+            )
+            .into_any_element();
+    }
+    el.children(render_blocks(path, children, ctx))
+        .into_any_element()
+}
+
 fn render_spans(id: ElementId, spans: &[Span], size: Pixels, ctx: &RenderContext) -> AnyElement {
     let t = &ctx.theme;
-    let base = spans.first().map(|s| s.style.css).unwrap_or_default();
+    let base = compact_button(spans, None)
+        .or_else(|| spans.first().map(|s| s.style.css))
+        .unwrap_or_default();
     let size = base.size.map_or(size, |n| px(f32::from(n)));
     let height = base
         .line_height
@@ -1229,7 +1781,7 @@ fn render_spans(id: ElementId, spans: &[Span], size: Pixels, ctx: &RenderContext
         if span.style.code {
             style.background_color = Some(t.hover);
         }
-        if css.underline || span.style.underline || span.link.is_some() {
+        if css.underline || span.style.underline || (span.link.is_some() && !css.no_decoration) {
             style.underline = Some(UnderlineStyle {
                 thickness: px(1.),
                 color: Some(if span.link.is_some() {
@@ -1248,6 +1800,14 @@ fn render_spans(id: ElementId, spans: &[Span], size: Pixels, ctx: &RenderContext
             highlights.push((range, style));
         }
     }
+    let button = if base.inline_block
+        && let Some((_, href)) = links.first()
+        && spans.iter().all(|span| span.link.as_ref() == Some(href))
+    {
+        Some(href.clone())
+    } else {
+        None
+    };
     let styled = StyledText::new(text).with_highlights(highlights);
     let ranges: Vec<std::ops::Range<usize>> =
         links.iter().map(|(range, _)| range.clone()).collect();
@@ -1259,14 +1819,12 @@ fn render_spans(id: ElementId, spans: &[Span], size: Pixels, ctx: &RenderContext
     if let Some(family) = base.family {
         row = row.font_family(family);
     }
-    if let Some(bg) = base.background {
+    if let Some(bg) = base.background.filter(|_| base.paints_background) {
         row = row
             .bg(crate::theme::hex(bg))
             .text_color(crate::theme::text_on(crate::theme::hex(bg)));
     }
-    if base.padding > 0 {
-        row = row.p(px(f32::from(base.padding)));
-    }
+    row = box_spacing(row, base);
     if base.radius > 0 {
         row = row.rounded(px(f32::from(base.radius)));
     }
@@ -1275,6 +1833,29 @@ fn render_spans(id: ElementId, spans: &[Span], size: Pixels, ctx: &RenderContext
         Some("right") => row.text_right(),
         _ => row,
     };
+    // A single inline-block link owns its whole padded box. Keep the text
+    // renderer for mixed runs so adjacent links still have distinct targets.
+    if let Some(href) = button {
+        let tooltip = SharedString::from(href.clone());
+        row = match base.align {
+            Some("center") => row.self_center(),
+            Some("right") => row.self_end(),
+            _ => row.self_start(),
+        };
+        return row
+            .when_some(base.width, |el, width| {
+                el.w(px(f32::from(width))).max_w_full()
+            })
+            .when_some(base.border, |el, color| {
+                el.border_1().border_color(crate::theme::hex(color))
+            })
+            .id(id)
+            .cursor_pointer()
+            .child(styled)
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .on_click(move |_, window, cx| on_link(&href, window, cx))
+            .into_any_element();
+    }
     row.child(
         InteractiveText::new(id, styled)
             .on_click(ranges, move |index, window, cx| {
@@ -1307,6 +1888,7 @@ pub fn render_blocks(prefix: &str, blocks: &[Block], ctx: &RenderContext) -> Vec
             let path = child_id(prefix, index);
             let id = ElementId::Name(path.clone().into());
             match block {
+                Block::Panel(panel, children) => render_panel(&path, *panel, children, ctx),
                 Block::Paragraph(spans) => render_spans(id, spans, TEXT_MD, ctx),
                 Block::Heading(level, spans) => {
                     let size = match level {
@@ -1368,14 +1950,28 @@ pub fn render_blocks(prefix: &str, blocks: &[Block], ctx: &RenderContext) -> Vec
                         let row_path = child_id(&path, row_index);
                         div().flex().flex_row().children(row.iter().enumerate().map(
                             |(cell_index, cell)| {
+                                let panel = match cell.first() {
+                                    Some(Block::Panel(panel, _)) => Some(panel.0),
+                                    _ => None,
+                                };
+                                let width = panel
+                                    .and_then(|s| s.width)
+                                    .filter(|w| *w < 320)
+                                    .or_else(|| photo_width(cell));
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .flex_1()
+                                    .map(|el| match width {
+                                        Some(w) => el
+                                            .w(px(f32::from(w)))
+                                            .max_w(relative(if w >= 240 { 0.8 } else { 0.45 })),
+                                        None => el.flex_1(),
+                                    })
                                     .min_w(px(0.))
-                                    .gap(SPACE_1)
-                                    .px(SPACE_2)
-                                    .py(SPACE_1)
+                                    .when(panel.is_some_and(|s| !s.top), |el| el.justify_center())
+                                    .when(panel.is_none(), |el| {
+                                        el.gap(SPACE_1).px(SPACE_2).py(SPACE_1)
+                                    })
                                     .children(render_blocks(
                                         &child_id(&row_path, cell_index),
                                         cell,
@@ -1396,56 +1992,48 @@ pub fn render_blocks(prefix: &str, blocks: &[Block], ctx: &RenderContext) -> Vec
                     .child(text.clone())
                     .into_any_element(),
                 // Inline (`cid:`) pictures resolved to stored attachments: local, always shown.
-                Block::Image { src, .. } if crate::attachments::is_inline_file(src) => div()
-                    .max_w(px(640.))
-                    .child(
-                        img(std::path::PathBuf::from(src))
-                            .max_w_full()
-                            .rounded(RADIUS_MD),
-                    )
-                    .into_any_element(),
-                Block::Image { src, alt } => {
-                    let label: SharedString = if alt.is_empty() {
-                        "Image".into()
-                    } else {
-                        alt.clone().into()
-                    };
-                    let (border, surface, subtle) = (t.border_subtle, t.surface, t.text_subtle);
+                Block::Image {
+                    src, layout, link, ..
+                } if crate::attachments::is_inline_file(src) => picture(
+                    img(std::path::PathBuf::from(src)),
+                    *layout,
+                    id,
+                    link.as_deref(),
+                    ctx,
+                ),
+                Block::Image {
+                    src,
+                    alt,
+                    layout,
+                    link,
+                } => {
+                    // Unavailable images keep their accessible text in the sender's palette.
+                    let label = SharedString::from(alt.clone());
+                    let fallback = layout
+                        .background
+                        .map(|c| crate::theme::text_on(crate::theme::hex(c)))
+                        .unwrap_or(t.text_muted);
                     let placeholder = move || {
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(SPACE_2)
-                            .self_start()
-                            .px(SPACE_2)
-                            .py(SPACE_1)
-                            .rounded(RADIUS_MD)
-                            .border_1()
-                            .border_color(border)
-                            .bg(surface)
+                            .min_w(px(0.))
+                            .max_w_full()
+                            .overflow_hidden()
+                            .text_center()
                             .text_size(TEXT_SM)
-                            .text_color(subtle)
-                            .child(Icon::new(IconName::ImageOff).size(ICON_SIZE_SM))
-                            .child(label.clone())
+                            .text_color(fallback)
+                            .when(!label.is_empty(), |el| el.child(label.clone()))
                             .into_any_element()
                     };
                     if ctx.show_images && is_remote(src) {
-                        let source = if src.starts_with("//") {
-                            format!("https:{src}")
-                        } else {
-                            src.clone()
-                        };
+                        let source = remote_url(src);
                         // Pictures that fail to load keep their alt text.
-                        div()
-                            .max_w(px(640.))
-                            .child(
-                                img(source)
-                                    .max_w_full()
-                                    .rounded(RADIUS_MD)
-                                    .with_fallback(placeholder),
-                            )
-                            .into_any_element()
+                        picture(
+                            img(source).with_fallback(placeholder),
+                            *layout,
+                            id,
+                            link.as_deref(),
+                            ctx,
+                        )
                     } else {
                         placeholder()
                     }
@@ -1488,6 +2076,231 @@ mod tests {
 
     fn text(blocks: &[Block]) -> String {
         to_text(blocks)
+    }
+
+    #[test]
+    fn layout_keeps_sender_column_across_image_and_paragraphs() {
+        let blocks = parse(
+            r##"<table width="600" bgcolor="#fff"><tr><td><p>Hello</p>
+            <img src="https://example.org/logo"><p>Welcome</p></td></tr></table>"##,
+        );
+        assert_eq!(super::body_width(&blocks), Some(600));
+        assert!(
+            blocks
+                .iter()
+                .all(|block| super::background(block) == Some(0xffffff))
+        );
+        assert_eq!(super::body_width(&parse("<p>Plain</p>")), None);
+    }
+
+    #[test]
+    fn mixed_backgrounds_preserve_column_and_logo_size() {
+        let blocks = parse(
+            r##"<table width="600"><tr><td bgcolor="#fff"><p>Body</p></td></tr></table>
+            <div style="background-color:#eee;text-align:center"><img width="168px" src="cid:logo"><p>Footer</p></div>"##,
+        );
+        assert_eq!(super::body_width(&blocks), Some(600));
+        let Block::Image { layout, .. } = &blocks[1] else {
+            panic!("missing logo")
+        };
+        assert_eq!(layout.width, Some(168));
+        assert_eq!(layout.align, Some("center"));
+        assert_eq!(layout.background, Some(0xeeeeee));
+    }
+
+    #[test]
+    fn presentation_cells_keep_spacing_and_nested_button_styles() {
+        let blocks = parse(
+            r##"<table role="presentation" style="max-width:600px">
+            <tr><td style="padding:30px 44px 36px;background:#141b28">
+            <img src="https://example.org/banner.png" width="600">
+            <table role="presentation" align="center"><tr>
+            <td bgcolor="#a3ea2a" style="border-radius:8px">
+            <a href="https://example.org" style="display:inline-block;padding:14px 30px;text-decoration:none">Read</a>
+            </td></tr></table></td></tr></table>"##,
+        );
+        assert!(has_remote_images(&blocks));
+        assert_eq!(super::body_width(&blocks), Some(600));
+        assert_eq!(text(&blocks), "Read");
+        let Block::Panel(_, rows) = &blocks[0] else {
+            panic!("table")
+        };
+        let Block::Panel(cell, inner) = &rows[0] else {
+            panic!("cell")
+        };
+        assert_eq!(cell.0.padding, [30, 44, 36, 44]);
+        let Block::Panel(_, button) = &inner[1] else {
+            panic!("button table")
+        };
+        let Block::Panel(button, content) = &button[0] else {
+            panic!("button")
+        };
+        assert_eq!(button.0.radius, 8);
+        assert_eq!(button.0.align, Some("center"));
+        let Block::Paragraph(label) = &content[0] else {
+            panic!("label")
+        };
+        assert_eq!(label[0].style.css.padding, [14, 30, 14, 30]);
+        assert!(label[0].style.css.inline_block && label[0].style.css.no_decoration);
+    }
+
+    #[test]
+    fn nested_cards_own_their_fill_and_image_links_are_sanitized() {
+        let blocks = parse(
+            r##"<table role="presentation" bgcolor="#111"><tr><td align="center">
+            <table role="presentation"><tr><td><p>Title</p>
+            <a href="https://example.org"><img src="cid:test"></a>
+            <a href="javascript:void(0)"><img src="cid:test2"></a></td></tr></table>
+            </td></tr></table>"##,
+        );
+        let Block::Panel(outer, row) = &blocks[0] else {
+            panic!()
+        };
+        assert!(outer.0.paints_background);
+        let Block::Panel(_, inner) = &row[0] else {
+            panic!()
+        };
+        let Block::Panel(_, rows) = &inner[0] else {
+            panic!()
+        };
+        let Block::Panel(cell, contents) = &rows[0] else {
+            panic!()
+        };
+        assert!(!cell.0.paints_background);
+        assert_eq!(cell.0.align, None);
+        assert!(
+            matches!(&contents[1], Block::Image{link:Some(link),..} if link=="https://example.org")
+        );
+        assert!(matches!(&contents[2], Block::Image { link: None, .. }));
+    }
+
+    #[test]
+    fn auto_table_fits_intrinsic_grid_and_outer_gutters() {
+        let photo = r#"<td><div style="width:130px;padding:0 2.5px 5px 2.5px;;background:url(https://example.org/a.jpg) center / cover;height:162px;margin:1px"></div></td>"#;
+        let blocks = parse(&format!(
+            r#"<table role="presentation" align="center"><tr>
+            <td width="16"></td><td><table role="presentation" width="394"><tr>
+            <td><table role="presentation" width="394"><tr>{}</tr></table></td>
+            </tr></table></td><td width="16"></td></tr></table>"#,
+            photo.repeat(3)
+        ));
+        assert_eq!(super::column_width(&blocks), Some(446));
+    }
+
+    #[test]
+    fn background_photos_keep_dimensions_links_and_privacy_controls() {
+        let blocks = parse(
+            r#"<a href="https://example.org/post"><div style="width:130px;;background:url('https://cdn.example/a.jpg?x=1&amp;y=2') no-repeat center / cover;height:162px;margin:1px"><img width="18" src="cid:icon"></div></a>"#,
+        );
+        assert!(has_remote_images(&blocks));
+        let Block::Image {
+            src, layout, link, ..
+        } = &blocks[0]
+        else {
+            panic!()
+        };
+        assert_eq!(src, "https://cdn.example/a.jpg?x=1&y=2");
+        assert_eq!(link.as_deref(), Some("https://example.org/post"));
+        assert!(layout.cover);
+        assert_eq!((layout.width, layout.height), (Some(130), Some(162)));
+        assert_eq!(blocks.len(), 2);
+        for src in [
+            "javascript:alert(1)",
+            "file:///tmp/private",
+            "data:text/html,test",
+        ] {
+            assert!(super::background_src(&format!("background:url({src})")).is_none());
+        }
+        assert!(parse(r#"<div style="width:1px;height:1px;background:url(https://example.org/pixel)"></div>"#).is_empty());
+    }
+
+    #[test]
+    fn nested_boxes_preserve_padding_without_repeating_it_on_text() {
+        let blocks = parse(
+            r#"<div style="max-width:600px;padding:24px;border:1px solid red"><span style="display:block">Title</span><span style="display:block">Body</span><div style="padding:8px">Footer</div></div>"#,
+        );
+        let [Block::Panel(panel, children)] = blocks.as_slice() else {
+            panic!()
+        };
+        assert_eq!(panel.0.padding, [24; 4]);
+        assert_eq!(panel.0.border, Some(0xff0000));
+        assert_eq!(children.len(), 3);
+        assert_eq!(text(&blocks), "Title\n\nBody\n\nFooter");
+        let Block::Panel(_, footer) = &children[2] else {
+            panic!()
+        };
+        let Block::Paragraph(spans) = &footer[0] else {
+            panic!()
+        };
+        assert_eq!(spans[0].style.css.padding, [0; 4]);
+    }
+
+    #[test]
+    fn button_inside_link_keeps_its_width_and_alignment() {
+        let blocks = parse(
+            r#"<a href="https://example.org"><div style="width:200px;background:blue;margin:auto;text-align:center">Open</div></a>"#,
+        );
+        let [Block::Paragraph(spans)] = blocks.as_slice() else {
+            panic!()
+        };
+        assert!(spans[0].style.css.inline_block);
+        assert_eq!(spans[0].style.css.width, Some(200));
+        assert_eq!(spans[0].style.css.align, Some("center"));
+    }
+
+    #[test]
+    fn avatar_cells_leave_space_for_text_and_keep_round_corners() {
+        let blocks = parse(
+            r#"<table role="presentation"><tr><td><img width="90" height="90" style="border-radius:50%" src="cid:test"></td><td>Profile</td></tr></table>"#,
+        );
+        let [Block::Panel(_, table)] = blocks.as_slice() else {
+            panic!()
+        };
+        let Block::Table(rows) = &table[0] else {
+            panic!()
+        };
+        assert_eq!(super::photo_width(&rows[0][0]), Some(90));
+        assert_eq!(super::photo_width(&rows[0][1]), None);
+        let Block::Panel(_, children) = &rows[0][0][0] else {
+            panic!()
+        };
+        assert!(matches!(&children[0],Block::Image{layout,..} if layout.round));
+    }
+
+    #[test]
+    fn compact_actions_support_cell_and_link_backgrounds() {
+        let blocks = parse(
+            r#"<a href="https://example.org"><div style="background:black;max-width:600px;font-size:28px;line-height:42px;border-radius:36px;padding:15px 0">Details</div></a>"#,
+        );
+        let Block::Paragraph(spans) = &blocks[0] else {
+            panic!()
+        };
+        let mut label = spans.clone();
+        let surface = label[0].style.css;
+        let direct = super::compact_button(&label, None).unwrap();
+        assert_eq!(direct.line_height, Some(22));
+        assert_eq!(direct.padding, [10, 22, 10, 22]);
+        assert_eq!(direct.width, None);
+        label[0].style.css.paints_background = false;
+        assert!(super::compact_button(&label, None).is_none());
+        assert_eq!(super::compact_button(&label, Some(surface)), Some(direct));
+        label[0].link = None;
+        assert!(super::compact_button(&label, Some(surface)).is_none());
+    }
+
+    #[test]
+    fn responsive_mail_uses_available_pane_width() {
+        let html = r#"<style>@media screen and (max-width:480px) {
+            .title {font-size:32px !important; padding-left:20px !important}
+        }</style><p class="title" style="font-size:42px;padding:30px 44px">Title</p>"#;
+        for (width, size, left) in [(380, 32, 20), (600, 42, 44)] {
+            let blocks = super::parse_at_width(html, width);
+            let Block::Paragraph(spans) = &blocks[0] else {
+                panic!()
+            };
+            assert_eq!(spans[0].style.css.size, Some(size));
+            assert_eq!(spans[0].style.css.padding[3], left);
+        }
     }
 
     #[test]
@@ -1574,7 +2387,9 @@ mod tests {
             blocks[1],
             Block::Image {
                 src: "https://cdn.example/a.png".into(),
-                alt: "Logo".into()
+                alt: "Logo".into(),
+                link: None,
+                layout: Default::default()
             }
         );
         assert_eq!(blocks.len(), 3);

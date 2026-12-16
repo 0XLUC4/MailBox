@@ -197,6 +197,7 @@ impl Shell {
             .bg(t.surface)
             .border_b_1()
             .border_color(t.border_subtle)
+            .child(titlebar::WindowControls::Left)
             .child(titlebar::drag_area(
                 div()
                     .id("top-bar-drag")
@@ -219,7 +220,7 @@ impl Shell {
             .child(titlebar::drag_area(
                 div().id("top-bar-gap").flex_shrink_0().w(SPACE_4).h_full(),
             ))
-            .child(titlebar::WindowControls)
+            .child(titlebar::WindowControls::Right)
     }
 }
 

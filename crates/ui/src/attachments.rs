@@ -271,7 +271,7 @@ fn resolve_in(message: &Message, blocks: &mut [crate::mail::html::Block], nth: &
                     *src = path.to_string_lossy().into_owned();
                 }
             }
-            Block::Quote(inner) => resolve_in(message, inner, nth),
+            Block::Quote(inner) | Block::Panel(_, inner) => resolve_in(message, inner, nth),
             Block::Table(rows) => {
                 for cell in rows.iter_mut().flatten() {
                     resolve_in(message, cell, nth);

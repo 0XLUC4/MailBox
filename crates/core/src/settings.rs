@@ -178,6 +178,7 @@ pub struct Settings {
     pub reading_pane: ReadingPane,
     /// Group messages by conversation.
     pub conversations: bool,
+    pub block_remote_images: bool,
     /// Seconds before an opened message is marked read; `None` = never automatically.
     pub mark_read_after_secs: Option<u32>,
     pub week_start: WeekStart,
@@ -200,6 +201,7 @@ impl Default for Settings {
             ribbon: RibbonMode::Simplified,
             reading_pane: ReadingPane::Right,
             conversations: true,
+            block_remote_images: false,
             mark_read_after_secs: Some(0),
             week_start: WeekStart::Monday,
             work_start_hour: 9,
@@ -443,8 +445,11 @@ mod tests {
         let store = store();
         assert_eq!(Settings::load(&store).unwrap(), Settings::default());
 
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.block_remote_images);
         let mut history = History::new();
         let mut settings = Settings {
+            block_remote_images: true,
             theme: ThemePreference::Dark,
             font_size: 15,
             ..Settings::default()

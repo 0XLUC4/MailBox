@@ -341,8 +341,18 @@ pub(crate) fn mail_font(stack: &str) -> Option<&'static str> {
     let installed = INSTALLED_FONTS.get()?;
     stack.split(',').take(12).find_map(|name| {
         let name = name.trim().trim_matches(['\'', '"']);
+        let key = name.to_ascii_lowercase();
         installed
-            .get(&name.to_ascii_lowercase())
+            .get(&key)
+            .or_else(|| {
+                let compatible = match key.as_str() {
+                    "arial" | "helvetica" => "liberation sans",
+                    "times new roman" | "times" => "liberation serif",
+                    "courier new" | "courier" => "liberation mono",
+                    _ => return None,
+                };
+                installed.get(compatible)
+            })
             .map(String::as_str)
     })
 }

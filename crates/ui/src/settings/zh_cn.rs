@@ -162,6 +162,12 @@ pub(super) const ZH_CN: &[(&str, &str)] = &[
     ("Bottom", "底部"),
     ("Off", "关闭"),
     ("Group messages by conversation", "按会话对邮件分组"),
+    ("Reload pictures", "重新加载图片"),
+    ("Block remote pictures", "阻止加载远程图片"),
+    (
+        "Loading pictures can tell senders when you open a message.",
+        "加载图片可能会让发件人知道你何时打开邮件。",
+    ),
     ("Mark as read when opened", "打开后标为已读"),
     ("Immediately", "立即"),
     ("After 5 s", "5 秒后"),
