@@ -4017,7 +4017,7 @@ dependencies = [
 
 [[package]]
 name = "mailbox"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "embed-resource",
  "mailbox-core",
@@ -4029,7 +4029,7 @@ dependencies = [
 
 [[package]]
 name = "mailbox-core"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -4041,14 +4041,14 @@ dependencies = [
 
 [[package]]
 name = "mailbox-devserver"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "chrono",
 ]
 
 [[package]]
 name = "mailbox-sync"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "chrono",
  "imap",
@@ -4068,7 +4068,7 @@ dependencies = [
 
 [[package]]
 name = "mailbox-ui"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "async-channel",
  "chrono",
@@ -4090,7 +4090,7 @@ dependencies = [
 
 [[package]]
 name = "mailbox-updater"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -4100,7 +4100,7 @@ dependencies = [
 
 [[package]]
 name = "mailbox-window-handle"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "raw-window-handle",
  "windows 0.62.2",
