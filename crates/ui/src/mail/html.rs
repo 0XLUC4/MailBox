@@ -1217,11 +1217,17 @@ pub fn has_own_colors(html: &str) -> bool {
     sets("color", &[':', '=']) || sets("background", &[':', '=', '-'])
 }
 
+/// A photo pasted in a message is often wider than the pane: shrink it instead of making the
+/// whole message scroll sideways. Zero specificity (the sender's CSS wins); pictures with a set
+/// height (they would be squashed) or in a table (newsletter layouts) keep their size.
+const FIT_PICTURES: &str =
+    ":where(img:not([height],[style*=\"height\"],table img)){max-width:100%;}";
+
 /// The sender's HTML (with no colors of its own, see `has_own_colors`) in the app's colors:
 /// it reads like the rest of the pane, in light and dark themes.
 pub fn with_app_colors(html: &str, colors: &PageColors) -> String {
     let style = format!(
-        "<style>:root{{color-scheme:{};}}html,body{{background:{};color:{};}}a{{color:{};}}:where(html){{font-family:{};}}</style>",
+        "<style>:root{{color-scheme:{};}}html,body{{background:{};color:{};}}a{{color:{};}}:where(html){{font-family:{};}}{FIT_PICTURES}</style>",
         colors.scheme(),
         colors.background,
         colors.text,
@@ -1236,7 +1242,7 @@ pub fn with_default_font(html: &str) -> String {
     insert_style(
         html,
         &format!(
-            "<style>:where(html){{font-family:{};}}</style>",
+            "<style>:where(html){{font-family:{};}}{FIT_PICTURES}</style>",
             crate::theme::CSS_UI_FONT
         ),
     )
@@ -1250,7 +1256,7 @@ pub fn on_white(html: &str) -> String {
     insert_style(
         html,
         &format!(
-            "<style>:where(body:not([bgcolor],[background])){{background-color:#fff;}}:where(html){{font-family:{};}}</style>",
+            "<style>:where(body:not([bgcolor],[background])){{background-color:#fff;}}:where(html){{font-family:{};}}{FIT_PICTURES}</style>",
             crate::theme::CSS_UI_FONT
         ),
     )

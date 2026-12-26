@@ -396,16 +396,20 @@ fn apply_update(state: &Entity<AppState>, message_id: Id, cx: &mut App) {
     });
 }
 
-/// Invitation banner for the reading pane, or `None` when `message_id` carries no
+/// Invitation banner for the reading pane, or `None` when `message` carries no
 /// calendar invitation. Call it from the message view's render.
 pub fn invitation_bar(
     state: &Entity<AppState>,
-    message_id: Id,
+    message: &Message,
     cx: &mut App,
 ) -> Option<AnyElement> {
+    // Runs on every frame: most mail stops here, before any store or disk read.
+    if !message.attachments.iter().any(is_calendar_attachment) {
+        return None;
+    }
+    let message_id = message.id;
     let t = theme(cx).clone();
     let store = state.read(cx).store();
-    let message = store.get::<Message>(message_id).ok().flatten()?;
     let my_email = sending_account(store, message.account_id)
         .map(|account| account.email)
         .unwrap_or_default();
@@ -413,7 +417,7 @@ pub fn invitation_bar(
     if message.from.email.eq_ignore_ascii_case(&my_email) {
         return None;
     }
-    let invitation = incoming_invitation(&message)?;
+    let invitation = incoming_invitation(message)?;
     let main = invitation.main()?.clone();
     let answer = current_answer(store, &invitation, &my_email);
     let (icon, heading) = match invitation.method {

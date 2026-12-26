@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use mailbox_core::settings::IconColor;
 
 use crate::components::{Icon, IconButton, IconName};
 use crate::theme::{
@@ -136,6 +137,42 @@ pub fn setting_row(
                 }),
         )
         .child(control)
+}
+
+/// The app icon in each of its colours; the selected one is ringed.
+pub fn icon_choices(
+    current: IconColor,
+    on_select: impl Fn(IconColor, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    let t = theme(cx).clone();
+    let on_select: SelectHandler<IconColor> = Rc::new(on_select);
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(SPACE_1)
+        .children(IconColor::OPTIONS.map(|(name, color)| {
+            let on_select = on_select.clone();
+            let hover = t.hover;
+            div()
+                .id(name)
+                .p(SPACE_1)
+                .rounded(RADIUS_MD)
+                .border_2()
+                .border_color(if color == current {
+                    t.accent
+                } else {
+                    t.background.alpha(0.)
+                })
+                .hover(move |style| style.bg(hover))
+                .cursor_pointer()
+                .child(crate::titlebar::app_icon_in(color, px(28.)))
+                .tooltip(move |window, cx| {
+                    gpui::component::tooltip::Tooltip::new(super::tr(cx, name)).build(window, cx)
+                })
+                .on_click(move |_, window, cx| on_select(color, window, cx))
+        }))
 }
 
 /// Round colour choices; the selected one is ringed.

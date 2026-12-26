@@ -375,6 +375,31 @@ fn local_flags_moves_and_deletes_are_pushed() {
 }
 
 #[test]
+fn flags_are_downloaded_again_only_when_the_folder_changed() {
+    let (server, config) = start(true);
+    let mut backend = backend(&config);
+    backend.connect().unwrap();
+    let first = backend.status("INBOX").unwrap();
+    assert!(!first.flags.is_empty());
+
+    // Same HIGHESTMODSEQ: the list kept from last time answers, not the server's messages.
+    server.with_store(|store| {
+        for message in store.folder_mut("INBOX").unwrap().messages.values_mut() {
+            message.flags = vec!["\\Flagged".into()];
+        }
+    });
+    assert_eq!(backend.status("INBOX").unwrap(), first);
+
+    // A flag change and a new message each move it.
+    server.with_store(|store| store.folder_mut("INBOX").unwrap().generation += 1);
+    let changed = backend.status("INBOX").unwrap();
+    assert!(changed.flags.iter().all(|(_, flags)| flags.flagged));
+    server.with_store(|store| store.append("INBOX", b"Subject: new\r\n\r\nhi\r\n", &[]));
+    let grown = backend.status("INBOX").unwrap();
+    assert_eq!(grown.flags.len(), first.flags.len() + 1);
+}
+
+#[test]
 fn idle_wakes_up_when_mail_arrives() {
     let (server, config) = start(false);
     let store = server.store();

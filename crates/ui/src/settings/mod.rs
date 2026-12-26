@@ -11,7 +11,7 @@ use gpui::component::switch::Switch;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use mailbox_core::settings::{
-    Density, Language, ReadingPane, RibbonMode, Settings, ThemePreference, WeekStart,
+    Density, IconColor, Language, ReadingPane, RibbonMode, Settings, ThemePreference, WeekStart,
 };
 
 use crate::actions::{OpenAbout, OpenSignatures};
@@ -23,7 +23,7 @@ use crate::theme::{
     SPACE_6, SPACE_8, TEXT_LG, TEXT_MD, TEXT_XL, theme,
 };
 pub use accounts::ordered_accounts;
-use controls::{segmented, setting_row, stepper, swatches};
+use controls::{icon_choices, segmented, setting_row, stepper, swatches};
 pub use i18n::tr;
 pub use prefs::{prefs, update_settings};
 
@@ -177,6 +177,12 @@ impl SettingsView {
             cx,
         );
         let state = self.state.clone();
+        let icon = icon_choices(
+            settings.icon_color,
+            move |value: IconColor, _, cx| update_settings(&state, cx, |s| s.icon_color = value),
+            cx,
+        );
+        let state = self.state.clone();
         let density = segmented(
             "density",
             &[
@@ -218,7 +224,7 @@ impl SettingsView {
             move |value, _, cx| update_settings(&state, cx, |s| s.ribbon = value),
             cx,
         );
-        vec![
+        let mut rows = vec![
             setting_row(tr(cx, "Theme"), None, theme_choice, cx).into_any_element(),
             setting_row(tr(cx, "Accent colour"), None, accent, cx).into_any_element(),
             setting_row(
@@ -236,7 +242,14 @@ impl SettingsView {
                 cx,
             )
             .into_any_element(),
-        ]
+        ];
+        // Elsewhere the icon belongs to the installed app: a window cannot change it.
+        if cfg!(windows) {
+            let description = tr(cx, "Colour of the letter in the taskbar and the app.");
+            let row = setting_row(tr(cx, "App icon"), Some(description.into()), icon, cx);
+            rows.insert(2, row.into_any_element());
+        }
+        rows
     }
 
     fn render_mail(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {

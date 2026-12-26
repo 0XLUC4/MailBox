@@ -303,6 +303,11 @@ fn sql_contains(columns: &[&str], needle: &str) -> Option<(String, Vec<Value>)> 
     Some((sql, vec![Value::Text(needle.to_owned())]))
 }
 
+/// `categories_json` read from the headers index: in the table it is stored after the HTML body,
+/// so testing it there reads the whole message from disk (3 times slower text search).
+const CATEGORIES: &str = "(SELECT h.categories_json FROM messages h INDEXED BY messages_headers \
+     WHERE h.folder_id = messages.folder_id AND h.date = messages.date AND h.id = messages.id)";
+
 /// SQL condition for one filter, and whether it is exact (else a superset, only usable when the
 /// term is not negated). None: no narrowing.
 fn sql_filter(filter: &Filter, folders: &FolderNames) -> Option<(String, Vec<Value>, bool)> {
@@ -313,19 +318,23 @@ fn sql_filter(filter: &Filter, folders: &FolderNames) -> Option<(String, Vec<Val
         sql_contains(columns, needle).map(|(sql, params)| (sql, params, false))
     };
     match filter {
-        Filter::Text(needle) => superset(
-            &[
-                "subject",
-                "from_name",
-                "from_email",
-                "to_json",
-                "cc_json",
-                "preview",
-                "body_text",
-                "categories_json",
-            ],
-            needle,
-        ),
+        Filter::Text(needle) => {
+            let (message, mut params) = sql_contains(
+                &[
+                    "subject",
+                    "from_name",
+                    "from_email",
+                    "to_json",
+                    "cc_json",
+                    "preview",
+                    "body_text",
+                ],
+                needle,
+            )?;
+            let (categories, more) = sql_contains(&[CATEGORIES], needle)?;
+            params.extend(more);
+            Some((format!("{message} OR {categories}"), params, false))
+        }
         Filter::From(needle) => superset(&["from_name", "from_email"], needle),
         Filter::To(needle) => superset(&["to_json", "cc_json"], needle),
         Filter::Subject(needle) => superset(&["subject"], needle),
@@ -368,7 +377,8 @@ fn sql_filter(filter: &Filter, folders: &FolderNames) -> Option<(String, Vec<Val
 }
 
 /// Runs `query`, newest first, at most `limit` results. An empty query returns nothing.
-/// Rows are streamed (never all in memory) and the scan stops at `limit`.
+/// Rows are streamed (never all in memory) and the scan stops at `limit`. Results come without
+/// their HTML body.
 pub fn search(store: &Store, query: &SearchQuery, limit: usize) -> Result<Vec<Message>> {
     if query.is_empty() || limit == 0 {
         return Ok(Vec::new());
@@ -394,7 +404,8 @@ pub fn search(store: &Store, query: &SearchQuery, limit: usize) -> Result<Vec<Me
     store.scan(
         &clause,
         rusqlite::params_from_iter(params),
-        |message: Message| {
+        |mut message: Message| {
+            message.body_html = None;
             if query.matches(&message, &folders) {
                 results.push(message);
             }
@@ -509,6 +520,7 @@ mod tests {
         assert_eq!(ids("in:archive"), vec![second.id]);
         assert_eq!(ids(&format!("folder:{}", inbox.id)), vec![first.id]);
         assert_eq!(ids("category:work"), vec![first.id]);
+        assert_eq!(ids("work"), vec![first.id], "plain text finds categories");
         assert_eq!(ids("to:me@example"), vec![first.id, second.id]);
         assert_eq!(ids("in:all"), vec![first.id, second.id]);
         assert_eq!(ids("importance:low"), Vec::<Id>::new());

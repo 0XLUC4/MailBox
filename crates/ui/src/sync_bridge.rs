@@ -42,7 +42,7 @@ use mailbox_sync::mime::preview;
 use mailbox_sync::state::LocalMessage;
 use mailbox_sync::thread::normalize_id;
 use mailbox_sync::utf7;
-use mailbox_sync::worker::BackendFactory;
+use mailbox_sync::worker::{BackendFactory, BodyRequest};
 use mailbox_sync::{
     AttachmentData, MailBackend, OutgoingMessage, ParsedMail, RemoteFlags, RemoteFolder, Request,
     SyncEvent, SyncResult, SyncState, WorkerHandle,
@@ -65,6 +65,8 @@ const BACKLOG_INTERVAL: Duration = Duration::from_millis(16);
 const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 /// Longest wait between retries after failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
+/// Setting set once [`Store::repair_previews`] ran.
+const PREVIEWS_REPAIRED_KEY: &str = "mail.previews_repaired";
 /// First sync of a folder downloads at most this many (newest) messages.
 const MAX_INITIAL: usize = 5000;
 /// Local folder (role `Custom`) whose messages are sent on the next Send/Receive.
@@ -117,6 +119,21 @@ pub fn is_offline(cx: &App) -> bool {
 /// Repeated calls while a download is pending are ignored.
 pub fn request_body(message_id: Id, cx: &mut App) {
     with_bridge(cx, |bridge, _| bridge.request_body(message_id));
+}
+
+/// Why the body of a headers-only message is not there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingBody {
+    Downloading,
+    /// The download failed, or no download is possible offline.
+    Unavailable,
+}
+
+/// State of a message shown without a body: starts its download when only its headers were
+/// synced (older than the offline period). `None`: the message really is empty.
+/// Cheap to call again on each render.
+pub fn missing_body(message_id: Id, cx: &mut App) -> Option<MissingBody> {
+    bridge(cx)?.update(cx, |bridge, _| bridge.missing_body(message_id))
 }
 
 /// Stops all workers and starts them again from `sync.json` (after editing accounts).
@@ -191,6 +208,8 @@ struct AccountSync {
     failed: HashMap<Id, String>,
     /// Bodies requested on demand.
     fetching: HashSet<Id>,
+    /// Bodies whose download failed: not asked again until the next successful sync.
+    unavailable: HashSet<Id>,
     /// Unread messages that arrived in the inbox during the current cycle.
     new_mail: Vec<Id>,
 }
@@ -371,6 +390,7 @@ impl SyncBridge {
                 sending: HashSet::new(),
                 failed: HashMap::new(),
                 fetching: HashSet::new(),
+                unavailable: HashSet::new(),
                 new_mail: Vec::new(),
             },
         );
@@ -398,6 +418,7 @@ impl SyncBridge {
             account.next_sync = now;
             account.failures = 0;
             account.failed.clear();
+            account.unavailable.clear();
         }
         self.poll(cx);
         // An account still busy with a sync did not start a cycle above: send its Outbox now
@@ -419,6 +440,7 @@ impl SyncBridge {
         let now = Instant::now();
         for account in self.accounts.values_mut() {
             account.worker.set_offline(offline);
+            account.unavailable.clear();
             account.next_sync = now;
         }
         self.refresh_status(cx);
@@ -431,14 +453,38 @@ impl SyncBridge {
             };
             if account.fetching.insert(message_id) {
                 let path = path.to_owned();
-                account.worker.request(Request::FetchBody {
+                account.worker.request(Request::FetchBody(BodyRequest {
                     local_id: message_id,
                     path,
                     uid,
-                });
+                }));
             }
             return;
         }
+    }
+
+    fn missing_body(&mut self, message_id: Id) -> Option<MissingBody> {
+        for account in self.accounts.values() {
+            if account.fetching.contains(&message_id) {
+                return Some(MissingBody::Downloading);
+            }
+            if account.unavailable.contains(&message_id) {
+                return Some(MissingBody::Unavailable);
+            }
+        }
+        let headers_only = self
+            .accounts
+            .values()
+            .find_map(|account| account.sync.find(message_id))
+            .is_some_and(|(_, _, link)| !link.has_body);
+        if !headers_only {
+            return None;
+        }
+        if self.offline {
+            return Some(MissingBody::Unavailable);
+        }
+        self.request_body(message_id);
+        Some(MissingBody::Downloading)
     }
 
     // ---------- polling ----------
@@ -572,6 +618,13 @@ impl SyncBridge {
                 account.fetching.remove(&local_id);
                 self.store_body(account, local_id, *parsed, cx);
             }
+            SyncEvent::BodyFailed { local_id, error } => {
+                account.fetching.remove(&local_id);
+                account.unavailable.insert(local_id);
+                crate::log::error(format_args!("could not download a message: {error}"));
+                // The reading pane shows it.
+                self.state.update(cx, |_, cx| cx.notify());
+            }
             SyncEvent::Sent { local_id } => self.after_sent(account, local_id, cx),
             SyncEvent::SendFailed { local_id, error } => {
                 account.sending.remove(&local_id);
@@ -597,9 +650,9 @@ impl SyncBridge {
         cx: &mut Context<Self>,
     ) {
         account.busy = false;
-        account.fetching.clear();
         match error {
             None => {
+                account.unavailable.clear();
                 account.failures = 0;
                 account.last_error = None;
                 account.next_sync = Instant::now() + poll_interval(&account.config);
@@ -793,7 +846,6 @@ impl SyncBridge {
     fn apply_remote_flags(&mut self, updates: Vec<(Id, RemoteFlags)>, cx: &mut Context<Self>) {
         let commands: Vec<Command> = updates
             .into_iter()
-            .filter(|(id, _)| self.existing(*id, cx).is_some())
             .map(|(id, flags)| Command::SetMessageFlags {
                 ids: vec![id],
                 read: Some(flags.seen),
@@ -807,9 +859,10 @@ impl SyncBridge {
     }
 
     fn delete_local(&mut self, ids: Vec<Id>, cx: &mut Context<Self>) {
+        let store = self.state.read(cx).store();
         let ids: Vec<Id> = ids
             .into_iter()
-            .filter(|id| self.existing(*id, cx).is_some())
+            .filter(|id| store.exists::<Message>(*id).unwrap_or(false))
             .collect();
         if !ids.is_empty() {
             self.apply(Command::DeleteMessages { ids }, cx);
@@ -1156,7 +1209,14 @@ impl SyncBridge {
         let sync_dir = self.data_dir.join("sync");
         let merged = self.update_store(cx, |store| {
             store.transaction(|store| {
-                store.repair_previews()?;
+                // Reads many bodies: once per database, new mail has correct previews.
+                if core_settings::get(store, PREVIEWS_REPAIRED_KEY)?.is_none() {
+                    store.repair_previews()?;
+                    command::apply(
+                        store,
+                        core_settings::set_json_command(PREVIEWS_REPAIRED_KEY, &true)?,
+                    )?;
+                }
                 decode_folder_names(store)?;
                 let folders = remote::merged_map(&store.merge_duplicate_folders()?);
                 if !folders.is_empty() {

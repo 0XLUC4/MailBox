@@ -1,10 +1,11 @@
 //! [`MailBackend`] over IMAP (`imap` crate, rustls, TLS/STARTTLS) and SMTP (`lettre`).
 //! Blocking: run it on a background thread (see [`crate::worker`]).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::Utc;
-use imap::types::{Fetch, Flag};
+use imap::types::{Fetch, Flag, Mailbox};
 use imap::{ClientBuilder, Connection, ConnectionMode, Session, TlsKind};
 use lettre::Transport;
 use lettre::address::Envelope;
@@ -44,6 +45,30 @@ pub struct ImapSmtpBackend {
     secret: Secret,
     session: Option<Session<Connection>>,
     capabilities: Capabilities,
+    /// Last status of each folder, by path, while its [`Snapshot`] stays the same.
+    statuses: HashMap<String, (Snapshot, FolderStatus)>,
+}
+
+/// What `SELECT` says about a folder. When nothing in it moved, neither did any message or flag
+/// (HIGHESTMODSEQ grows with every change, RFC 7162), so the flags need no new download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Snapshot {
+    uid_validity: u32,
+    uid_next: Uid,
+    exists: u32,
+    mod_seq: u64,
+}
+
+impl Snapshot {
+    /// `None` when the server does not number its changes: flags must be read every time.
+    fn of(mailbox: &Mailbox) -> Option<Self> {
+        Some(Self {
+            uid_validity: mailbox.uid_validity?,
+            uid_next: mailbox.uid_next?,
+            exists: mailbox.exists,
+            mod_seq: mailbox.highest_mod_seq.filter(|seq| *seq > 0)?,
+        })
+    }
 }
 
 impl ImapSmtpBackend {
@@ -63,6 +88,7 @@ impl ImapSmtpBackend {
             secret,
             session: None,
             capabilities: Capabilities::default(),
+            statuses: HashMap::new(),
         })
     }
 
@@ -238,8 +264,15 @@ impl MailBackend for ImapSmtpBackend {
     }
 
     fn status(&mut self, path: &str) -> SyncResult<FolderStatus> {
-        self.with_session(|session, _| {
+        let cached = self.statuses.remove(path);
+        let (snapshot, status) = self.with_session(|session, _| {
             let mailbox = session.select(path)?;
+            let snapshot = Snapshot::of(&mailbox);
+            if let Some((last, status)) = cached
+                && snapshot == Some(last)
+            {
+                return Ok((snapshot, status));
+            }
             let flags = if mailbox.exists == 0 {
                 Vec::new()
             } else {
@@ -249,12 +282,18 @@ impl MailBackend for ImapSmtpBackend {
                     .filter_map(|fetch| Some((fetch.uid?, flags_of(fetch))))
                     .collect()
             };
-            Ok(FolderStatus {
+            let status = FolderStatus {
                 uid_validity: mailbox.uid_validity.unwrap_or(0),
                 uid_next: mailbox.uid_next.unwrap_or(0),
                 flags,
-            })
-        })
+            };
+            Ok((snapshot, status))
+        })?;
+        if let Some(snapshot) = snapshot {
+            self.statuses
+                .insert(path.to_owned(), (snapshot, status.clone()));
+        }
+        Ok(status)
     }
 
     fn fetch_headers(&mut self, path: &str, uids: &[Uid]) -> SyncResult<Vec<RawMessage>> {

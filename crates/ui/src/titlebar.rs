@@ -6,8 +6,10 @@ use std::sync::{Arc, LazyLock};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use mailbox_core::settings::IconColor;
 
 use crate::components::{Icon, IconName};
+use crate::settings::prefs;
 use crate::theme::{ICON_SIZE_SM, theme};
 
 /// Height of the slim bar drawn above secondary windows.
@@ -24,15 +26,62 @@ fn client_controls(window: &Window) -> bool {
     cfg!(target_os = "linux") && matches!(window.window_decorations(), Decorations::Client { .. })
 }
 
-/// The app icon (`assets/icon.svg`, rendered by `cargo run -p mailbox --example make_icon`).
-pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/png/icon-128.png");
+/// The file of an icon colour (rendered by `cargo run -p mailbox --example make_icon`).
+macro_rules! icon_file {
+    ($color:expr, $extension:literal) => {
+        match $color {
+            IconColor::White => icon_file!(@ "white", $extension),
+            IconColor::Blue => icon_file!(@ "blue", $extension),
+            IconColor::Teal => icon_file!(@ "teal", $extension),
+            IconColor::Green => icon_file!(@ "green", $extension),
+            IconColor::Yellow => icon_file!(@ "yellow", $extension),
+            IconColor::Orange => icon_file!(@ "orange", $extension),
+            IconColor::Red => icon_file!(@ "red", $extension),
+            IconColor::Violet => icon_file!(@ "violet", $extension),
+        }
+    };
+    (@ $name:literal, $extension:literal) => {
+        include_bytes!(concat!("../../../assets/icons/", $name, ".", $extension))
+    };
+}
 
-static APP_ICON: LazyLock<Arc<Image>> =
-    LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())));
+/// The app icon in `color`, 128 px PNG.
+pub fn icon_png(color: IconColor) -> &'static [u8] {
+    icon_file!(color, "png")
+}
 
-/// The app icon as an element, `size` square.
-pub fn app_icon(size: Pixels) -> Img {
-    img(APP_ICON.clone()).size(size).flex_shrink_0()
+/// The app icon in the chosen colour as an element, `size` square.
+pub fn app_icon(size: Pixels, cx: &App) -> Img {
+    app_icon_in(prefs(cx).icon_color, size)
+}
+
+/// The app icon in `color` as an element, `size` square.
+pub fn app_icon_in(color: IconColor, size: Pixels) -> Img {
+    static IMAGES: LazyLock<Vec<(IconColor, Arc<Image>)>> = LazyLock::new(|| {
+        IconColor::OPTIONS
+            .iter()
+            .map(|&(_, color)| {
+                let png = icon_png(color).to_vec();
+                (color, Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+            })
+            .collect()
+    });
+    let image = IMAGES.iter().find(|(of, _)| *of == color);
+    img(image.map_or_else(|| Arc::new(Image::empty()), |(_, image)| image.clone()))
+        .size(size)
+        .flex_shrink_0()
+}
+
+/// Shows the chosen icon colour in the window's title bar and taskbar button (Windows only:
+/// elsewhere the icon belongs to the installed app, not to its windows).
+pub fn apply_icon(_window: &Window, _cx: &App) {
+    #[cfg(windows)]
+    {
+        let ico: &'static [u8] = icon_file!(prefs(_cx).icon_color, "ico");
+        if let Err(err) = mailbox_window_handle::set_icon(_window, ico) {
+            crate::log::error(format_args!("window icon not changed: {err}"));
+        }
+    }
 }
 
 /// Shared platform decorations for all windows.
@@ -73,6 +122,7 @@ pub fn open_window<V: Render>(
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> Result<AnyWindowHandle> {
     gpui::open_window(options, cx, |window, cx| {
+        apply_icon(window, cx);
         let content: AnyView = build(window, cx).into();
         cx.new(|_| WindowFrame { content })
     })

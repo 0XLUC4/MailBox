@@ -14,6 +14,9 @@ use crate::backend::{MailBackend, RemoteFlags, RemoteFolder, Uid};
 use crate::mime::{ParsedMail, parse_message};
 use crate::{SyncError, SyncResult};
 
+/// Messages updated on the server per command.
+const PUSH_CHUNK: usize = 200;
+
 /// Messages fetched per round trip (and per [`SyncEvent::NewMessages`]).
 pub const CHUNK: usize = 50;
 
@@ -48,6 +51,15 @@ impl PushOp {
     pub fn uid(&self) -> Uid {
         match self {
             Self::SetFlags { uid, .. } | Self::Move { uid, .. } | Self::Delete { uid, .. } => *uid,
+        }
+    }
+
+    /// Everything but the UID: operations with the same change go in one command.
+    fn change(&self) -> (u8, &str, &str, bool, bool) {
+        match self {
+            Self::SetFlags { path, flags, .. } => (0, path, "", flags.seen, flags.flagged),
+            Self::Move { path, target, .. } => (1, path, target, false, false),
+            Self::Delete { path, .. } => (2, path, "", false, false),
         }
     }
 }
@@ -118,6 +130,10 @@ pub enum SyncEvent {
         local_id: Id,
         parsed: Box<ParsedMail>,
     },
+    BodyFailed {
+        local_id: Id,
+        error: String,
+    },
     Sent {
         local_id: Id,
     },
@@ -143,32 +159,11 @@ pub fn run_cycle(
 ) -> SyncResult<()> {
     backend.connect()?;
 
-    for op in std::mem::take(&mut input.push) {
-        let result = match &op {
-            PushOp::SetFlags { path, uid, flags } => backend.set_flags(path, &[*uid], *flags),
-            PushOp::Move { path, uid, target } => backend.move_messages(path, &[*uid], target),
-            PushOp::Delete { path, uid } => backend.delete_messages(path, &[*uid]),
-        };
-        match result {
-            Ok(()) => {
-                if let Some(cursor) = input.cursors.get_mut(op.path()) {
-                    match &op {
-                        PushOp::SetFlags { uid, flags, .. } => {
-                            cursor.known.insert(*uid, *flags);
-                        }
-                        PushOp::Move { uid, .. } | PushOp::Delete { uid, .. } => {
-                            cursor.known.remove(uid);
-                        }
-                    }
-                }
-                emit(SyncEvent::Pushed(op));
-            }
-            Err(err @ (SyncError::Connection(_) | SyncError::Io(_))) => return Err(err),
-            Err(err) => emit(SyncEvent::Progress(format!(
-                "could not update message {} in {}: {err}",
-                op.uid(),
-                op.path()
-            ))),
+    let mut ops = std::mem::take(&mut input.push);
+    ops.sort_by(|a, b| a.change().cmp(&b.change()));
+    for group in ops.chunk_by(|a, b| a.change() == b.change()) {
+        for ops in group.chunks(PUSH_CHUNK) {
+            push(backend, ops, &mut input.cursors, emit)?;
         }
     }
 
@@ -190,6 +185,54 @@ pub fn run_cycle(
             input.max_initial,
             emit,
         )?;
+    }
+    Ok(())
+}
+
+/// Replays the same change on several messages of a folder in one round trip. A group the
+/// server refuses is retried message by message, so a bad one only holds back itself.
+fn push(
+    backend: &mut dyn MailBackend,
+    ops: &[PushOp],
+    cursors: &mut BTreeMap<String, FolderCursor>,
+    emit: &mut dyn FnMut(SyncEvent),
+) -> SyncResult<()> {
+    let Some(first) = ops.first() else {
+        return Ok(());
+    };
+    let uids: Vec<Uid> = ops.iter().map(PushOp::uid).collect();
+    let result = match first {
+        PushOp::SetFlags { path, flags, .. } => backend.set_flags(path, &uids, *flags),
+        PushOp::Move { path, target, .. } => backend.move_messages(path, &uids, target),
+        PushOp::Delete { path, .. } => backend.delete_messages(path, &uids),
+    };
+    match result {
+        Ok(()) => {
+            for op in ops {
+                if let Some(cursor) = cursors.get_mut(op.path()) {
+                    match op {
+                        PushOp::SetFlags { uid, flags, .. } => {
+                            cursor.known.insert(*uid, *flags);
+                        }
+                        PushOp::Move { uid, .. } | PushOp::Delete { uid, .. } => {
+                            cursor.known.remove(uid);
+                        }
+                    }
+                }
+                emit(SyncEvent::Pushed(op.clone()));
+            }
+        }
+        Err(err @ (SyncError::Connection(_) | SyncError::Io(_))) => return Err(err),
+        Err(_) if ops.len() > 1 => {
+            for op in ops {
+                push(backend, std::slice::from_ref(op), cursors, emit)?;
+            }
+        }
+        Err(err) => emit(SyncEvent::Progress(format!(
+            "could not update message {} in {}: {err}",
+            first.uid(),
+            first.path()
+        ))),
     }
     Ok(())
 }
@@ -284,12 +327,16 @@ fn fetch_new(
     let mut messages = Vec::with_capacity(uids.len());
     for raw in backend.fetch_headers(path, uids)? {
         match parse_message(&raw.data, raw.internal_date) {
-            Ok(parsed) => messages.push(FetchedMessage {
-                uid: raw.uid,
-                flags: raw.flags,
-                has_body: false,
-                parsed,
-            }),
+            Ok(mut parsed) => {
+                // The parser makes up an empty page when there is no body.
+                parsed.message.body_html = None;
+                messages.push(FetchedMessage {
+                    uid: raw.uid,
+                    flags: raw.flags,
+                    has_body: false,
+                    parsed,
+                });
+            }
             Err(err) => emit(SyncEvent::Progress(format!(
                 "skipped message {} in {path}: {err}",
                 raw.uid
@@ -400,6 +447,88 @@ mod tests {
             .collect()
     }
 
+    /// Counts commands and refuses any that touches UID 2.
+    struct Picky {
+        server: MemoryBackend,
+        commands: usize,
+    }
+
+    impl MailBackend for Picky {
+        fn connect(&mut self) -> SyncResult<()> {
+            self.server.connect()
+        }
+        fn list_folders(&mut self) -> SyncResult<Vec<RemoteFolder>> {
+            self.server.list_folders()
+        }
+        fn status(&mut self, path: &str) -> SyncResult<crate::backend::FolderStatus> {
+            self.server.status(path)
+        }
+        fn fetch_headers(
+            &mut self,
+            path: &str,
+            uids: &[Uid],
+        ) -> SyncResult<Vec<crate::backend::RawMessage>> {
+            self.server.fetch_headers(path, uids)
+        }
+        fn fetch_full(
+            &mut self,
+            path: &str,
+            uids: &[Uid],
+        ) -> SyncResult<Vec<crate::backend::RawMessage>> {
+            self.server.fetch_full(path, uids)
+        }
+        fn set_flags(&mut self, path: &str, uids: &[Uid], flags: RemoteFlags) -> SyncResult<()> {
+            self.commands += 1;
+            if uids.contains(&2) {
+                return Err(SyncError::Protocol("refused".into()));
+            }
+            self.server.set_flags(path, uids, flags)
+        }
+        fn move_messages(&mut self, path: &str, uids: &[Uid], target: &str) -> SyncResult<()> {
+            self.server.move_messages(path, uids, target)
+        }
+        fn delete_messages(&mut self, path: &str, uids: &[Uid]) -> SyncResult<()> {
+            self.server.delete_messages(path, uids)
+        }
+        fn append(&mut self, path: &str, raw: &[u8], flags: RemoteFlags) -> SyncResult<()> {
+            self.server.append(path, raw, flags)
+        }
+        fn send(&mut self, from: &str, recipients: &[String], raw: &[u8]) -> SyncResult<()> {
+            self.server.send(from, recipients, raw)
+        }
+    }
+
+    #[test]
+    fn same_flag_changes_go_in_one_command_and_a_refused_one_is_isolated() {
+        let read = RemoteFlags {
+            seen: true,
+            flagged: false,
+        };
+        let set = |uid| PushOp::SetFlags {
+            path: "INBOX".into(),
+            uid,
+            flags: read,
+        };
+        let push_uids = |uids: &[Uid]| {
+            let mut backend = Picky {
+                server: server(),
+                commands: 0,
+            };
+            backend.connect().unwrap();
+            let ops: Vec<PushOp> = uids.iter().copied().map(set).collect();
+            let mut pushed = Vec::new();
+            push(&mut backend, &ops, &mut BTreeMap::new(), &mut |event| {
+                if let SyncEvent::Pushed(op) = event {
+                    pushed.push(op.uid());
+                }
+            })
+            .unwrap();
+            (backend.commands, pushed)
+        };
+        assert_eq!(push_uids(&[1, 3, 4]), (1, vec![1, 3, 4]));
+        assert_eq!(push_uids(&[1, 2, 3]), (4, vec![1, 3]));
+    }
+
     /// The cursor a caller would hold after applying `events` for INBOX.
     fn inbox_cursor(events: &[SyncEvent]) -> FolderCursor {
         let mut cursor = FolderCursor::default();
@@ -446,6 +575,7 @@ mod tests {
         assert!(one.has_body);
         assert_eq!(one.parsed.message.body_text.trim(), "Body of one");
         assert!(!old.has_body, "older than offline_days: headers only");
+        assert_eq!(old.parsed.message.body_html, None);
         assert!(old.parsed.message.flags.read);
         assert_eq!(inbox_cursor(&events).highest_uid, 2);
     }

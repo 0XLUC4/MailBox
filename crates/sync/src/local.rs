@@ -71,7 +71,9 @@ pub fn store_fetched(
         message.flags.flagged |= existing.flags.flagged;
         message.flags.pinned = existing.flags.pinned;
         if !has_body {
-            has_body = !existing.body_text.is_empty() || existing.body_html.is_some();
+            // Not the HTML: older versions stored an empty page for headers-only mail. A message
+            // without any text is downloaded again when opened, at worst.
+            has_body = !existing.body_text.trim().is_empty();
             message.body_text = existing.body_text;
             message.body_html = existing.body_html;
             message.preview = existing.preview;

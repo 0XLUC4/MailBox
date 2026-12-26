@@ -386,6 +386,7 @@ impl Session {
                 "* 0 RECENT".to_owned(),
                 format!("* OK [UIDVALIDITY {}] ok", mailbox.uid_validity),
                 format!("* OK [UIDNEXT {}] ok", mailbox.uid_next),
+                format!("* OK [HIGHESTMODSEQ {}] ok", mailbox.generation + 1),
             ];
             (store.folder_name(&name).unwrap_or(name), lines)
         };

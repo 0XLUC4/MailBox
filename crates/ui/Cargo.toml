@@ -15,11 +15,15 @@ mailbox-sync.workspace = true
 ureq.workspace = true
 # In-app updates (GitHub Releases), see updater.rs.
 mailbox-updater.workspace = true
+# Previews of .docx attachments, see mail/attachment_preview.rs.
+roxmltree.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 gpui-pre-windows.workspace = true
 tauri-winrt-notification.workspace = true
 windows-registry.workspace = true
+windows = { workspace = true, features = ["Data_Pdf", "Foundation", "Storage_Streams"] }
 
 # HTML mail bodies in the system web engine (WebView2 / WKWebView), see mail/webview.rs.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

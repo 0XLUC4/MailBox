@@ -82,7 +82,7 @@ pub fn onboarding(state: Entity<AppState>, cx: &App) -> Div {
                 .border_1()
                 .border_color(t.border_subtle)
                 .bg(t.elevated)
-                .child(app_icon(px(56.)))
+                .child(app_icon(px(56.), cx))
                 .child(
                     div()
                         .flex()

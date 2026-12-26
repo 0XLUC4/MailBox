@@ -41,6 +41,10 @@ url = "2.5"
 # Windows integration (notifications, mailto handler); already in the lock file via deps.
 tauri-winrt-notification = "0.8.1"
 windows-registry = "0.6.1"
+# Window icon, first page of PDF attachments; same version as GPUI's.
+windows = "0.62"
+# Text of .docx attachments (previews).
+zip = { version = "4", default-features = false, features = ["deflate"] }
 # HTML mail bodies are shown in the system web engine (WebView2), see mail/webview.rs.
 wry = { version = "0.57.2", default-features = false }
 async-channel = "2.5.0"
@@ -65,3 +69,7 @@ opt-level = 2
 # topmost, so the mail webview (a child window) shows above it.
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

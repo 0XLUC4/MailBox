@@ -138,8 +138,7 @@ pub fn show(title: &str, body: &str, activation: Activation, cx: &App) {
         return;
     };
     let clicks = global.clicks.clone();
-    let sound = prefs(cx).notify_sound;
-    platform::show(title, body, sound, move || {
+    platform::show(title, body, prefs(cx), move || {
         // The receiver lives as long as the app.
         let _ = clicks.send(activation);
     });
@@ -216,8 +215,8 @@ pub fn reminder(title: &str, start: DateTime<Utc>, cx: &App) {
 #[cfg(windows)]
 mod platform {
     use std::path::PathBuf;
-    use std::sync::OnceLock;
 
+    use mailbox_core::settings::{IconColor, Settings};
     use tauri_winrt_notification::{IconCrop, Sound, Toast};
 
     /// AppUserModelID shown as the toast source (registered under HKCU on first use).
@@ -225,39 +224,37 @@ mod platform {
 
     /// Unpackaged apps need their AUMID registered (with a display name and icon) for toasts
     /// to show. Returns the icon file (a copy in the data dir: toasts take a file path), if
-    /// written.
-    fn register_app_id() -> Option<&'static PathBuf> {
-        static ICON: OnceLock<Option<PathBuf>> = OnceLock::new();
-        ICON.get_or_init(|| {
-            let icon = crate::sync_bridge::data_dir().join("app-icon.png");
-            let icon = std::fs::write(&icon, crate::titlebar::APP_ICON_PNG)
-                .is_ok()
-                .then_some(icon);
-            let key = windows_registry::CURRENT_USER
-                .create(format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
-            if let Ok(key) = key {
-                let _ = key.set_string("DisplayName", "Mailbox");
-                if let Some(icon) = &icon {
-                    let _ = key.set_string("IconUri", icon.to_string_lossy().as_ref());
-                }
+    /// written. One file per colour: Windows caches the picture by path.
+    fn register_app_id(color: IconColor) -> Option<PathBuf> {
+        let name = format!("app-icon-{color:?}.png").to_ascii_lowercase();
+        let icon = crate::sync_bridge::data_dir().join(name);
+        let png = crate::titlebar::icon_png(color);
+        let written = std::fs::read(&icon).is_ok_and(|current| current == png)
+            || std::fs::write(&icon, png).is_ok();
+        let icon = written.then_some(icon);
+        let key = windows_registry::CURRENT_USER
+            .create(format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
+        if let Ok(key) = key {
+            let _ = key.set_string("DisplayName", "Mailbox");
+            if let Some(icon) = &icon {
+                let _ = key.set_string("IconUri", icon.to_string_lossy().as_ref());
             }
-            icon
-        })
-        .as_ref()
+        }
+        icon
     }
 
-    pub fn show(title: &str, body: &str, sound: bool, on_click: impl Fn() + Send + 'static) {
-        let icon = register_app_id();
+    pub fn show(title: &str, body: &str, prefs: &Settings, on_click: impl Fn() + Send + 'static) {
+        let icon = register_app_id(prefs.icon_color);
         let mut toast = Toast::new(APP_ID);
         // Windows caches the registered icon (an entry made before it was set shows none):
         // the toast carries the logo itself.
         if let Some(icon) = icon {
-            toast = toast.icon(icon, IconCrop::Square, "Mailbox");
+            toast = toast.icon(&icon, IconCrop::Square, "Mailbox");
         }
         let result = toast
             .title(title)
             .text1(body)
-            .sound(sound.then_some(Sound::Default))
+            .sound(prefs.notify_sound.then_some(Sound::Default))
             .on_activated(move |_| {
                 on_click();
                 Ok(())
@@ -273,9 +270,11 @@ mod platform {
 mod platform {
     use std::process::Command;
 
+    use mailbox_core::settings::Settings;
+
     /// Shows a system notification. Clicks are not reported (`on_click` unused).
-    pub fn show(title: &str, body: &str, sound: bool, _on_click: impl Fn() + Send + 'static) {
-        let mut command = command(title, body, sound);
+    pub fn show(title: &str, body: &str, prefs: &Settings, _on_click: impl Fn() + Send + 'static) {
+        let mut command = command(title, body, prefs.notify_sound);
         // Waited on a thread: no zombie process, no blocking the UI.
         std::thread::spawn(move || {
             if let Err(err) = command.status() {

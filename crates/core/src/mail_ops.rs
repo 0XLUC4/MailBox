@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate};
-use rusqlite::Row;
 use rusqlite::types::{Type, Value};
+use rusqlite::{Row, params};
 
 use crate::command::Command;
 use crate::error::{Error, Result};
@@ -116,15 +116,20 @@ pub(crate) fn apply_flag(
     let due = due.filter(|_| flagged);
     let mut inverses = Vec::with_capacity(ids.len());
     for &id in ids {
-        let mut message = store.require::<Message>(id)?;
+        // Gone since (deleted by a sync): nothing to flag.
+        let Some(message) = store.message_header(id)? else {
+            continue;
+        };
         let previous_due = flag_due(store, id)?;
         if message.flags.flagged == flagged && previous_due == due {
             continue;
         }
         let previous_flagged = message.flags.flagged;
         if previous_flagged != flagged {
-            message.flags.flagged = flagged;
-            store.save(&mut message)?;
+            store
+                .conn()
+                .prepare_cached("UPDATE messages SET is_flagged = ?2 WHERE id = ?1")?
+                .execute(params![id, flagged])?;
         }
         match due {
             Some(due) => {
@@ -163,8 +168,16 @@ pub(crate) fn apply_copy(store: &Store, ids: &[Id], folder_id: Id) -> Result<Com
     Ok(Command::DeleteMessages { ids: copies })
 }
 
+/// Headers of the messages (bodies left out).
 fn load(store: &Store, ids: &[Id]) -> Result<Vec<Message>> {
-    ids.iter().map(|&id| store.require::<Message>(id)).collect()
+    ids.iter()
+        .map(|&id| {
+            store.message_header(id)?.ok_or(Error::NotFound {
+                kind: Message::KIND,
+                id,
+            })
+        })
+        .collect()
 }
 
 fn role_folder(store: &Store, account_id: Id, role: FolderRole) -> Result<Folder> {
@@ -378,7 +391,11 @@ pub fn delete_folder(store: &Store, folder_id: Id) -> Result<Command> {
 
     let mut commands = Vec::new();
     for &id in &subtree {
-        let ids: Vec<Id> = store.list_messages(id)?.into_iter().map(|m| m.id).collect();
+        let ids: Vec<Id> = store
+            .list_message_headers(id)?
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
         if !ids.is_empty() {
             commands.push(Command::MoveMessages {
                 ids,

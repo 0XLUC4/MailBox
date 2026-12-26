@@ -24,10 +24,11 @@ pub fn run(state: &Entity<AppState>, command: mailbox_core::Result<Command>, cx:
     })
 }
 
+/// Headers of the messages (bodies left out).
 fn messages(state: &Entity<AppState>, ids: &[Id], cx: &App) -> Vec<Message> {
     let store = state.read(cx).store();
     ids.iter()
-        .filter_map(|&id| store.get::<Message>(id).ok().flatten())
+        .filter_map(|&id| store.message_header(id).ok().flatten())
         .collect()
 }
 

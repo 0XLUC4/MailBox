@@ -1,12 +1,13 @@
 //! Background sync for one account: a worker thread executes [`Request`]s on its backend and
 //! streams [`SyncEvent`]s back; [`Request::Send`] goes to a separate send thread (own
-//! connection) so outgoing mail never waits behind a long sync cycle; an optional third
+//! connection) so outgoing mail never waits behind a long sync cycle; so does
+//! [`Request::FetchBody`], the message the user is waiting to read; an optional last
 //! connection waits in IMAP IDLE on the inbox and reports [`SyncEvent::RemoteChanged`].
 //! Blocking network IO never touches the UI thread.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -21,7 +22,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Wait before reconnecting the IDLE connection after an error.
 const IDLE_RETRY: Duration = Duration::from_secs(60);
 
-/// Creates a backend connection (called once for the worker and once for IDLE).
+/// The body connection closes after this long without a request.
+const FETCH_IDLE: Duration = Duration::from_secs(60);
+
+/// Creates a backend connection (called once per thread).
 pub type BackendFactory = Arc<dyn Fn() -> SyncResult<Box<dyn MailBackend>> + Send + Sync>;
 
 /// A message to submit, already rendered (see [`crate::formats::build_rfc5322`]).
@@ -35,14 +39,18 @@ pub struct OutgoingMessage {
     pub sent_path: Option<String>,
 }
 
+/// A headers-only message to download in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyRequest {
+    pub local_id: Id,
+    pub path: String,
+    pub uid: Uid,
+}
+
 #[derive(Debug)]
 pub enum Request {
     Sync(SyncInput),
-    FetchBody {
-        local_id: Id,
-        path: String,
-        uid: Uid,
-    },
+    FetchBody(BodyRequest),
     Send(OutgoingMessage),
     /// Work Offline: no network until switched back.
     SetOffline(bool),
@@ -53,6 +61,7 @@ pub enum Request {
 pub struct WorkerHandle {
     requests: Sender<Request>,
     sends: Sender<OutgoingMessage>,
+    bodies: Sender<BodyRequest>,
     events: Receiver<SyncEvent>,
     stop: Arc<AtomicBool>,
     offline: Arc<AtomicBool>,
@@ -79,6 +88,13 @@ impl WorkerHandle {
             .name("mailbox-send".into())
             .spawn(move || run_sender(backend, send_rx, send_events, &send_offline))?;
 
+        let (bodies, body_rx) = mpsc::channel();
+        let backend = factory()?;
+        let (body_events, body_offline) = (event_tx.clone(), offline.clone());
+        std::thread::Builder::new()
+            .name("mailbox-body".into())
+            .spawn(move || run_fetcher(backend, body_rx, body_events, &body_offline))?;
+
         if let Some(path) = idle_path {
             let backend = factory()?;
             let (stop, offline) = (stop.clone(), offline.clone());
@@ -89,6 +105,7 @@ impl WorkerHandle {
         Ok(Self {
             requests,
             sends,
+            bodies,
             events,
             stop,
             offline,
@@ -99,6 +116,7 @@ impl WorkerHandle {
     pub fn request(&self, request: Request) -> bool {
         match request {
             Request::Send(message) => self.sends.send(message).is_ok(),
+            Request::FetchBody(body) => self.bodies.send(body).is_ok(),
             request => self.requests.send(request).is_ok(),
         }
     }
@@ -160,26 +178,61 @@ fn run_worker(
                 };
                 emit(SyncEvent::Finished { error });
             }
-            Request::FetchBody {
-                local_id,
-                path,
-                uid,
-            } => {
-                if offline {
-                    continue;
-                }
-                match fetch_body(backend.as_mut(), &path, uid) {
-                    Ok(parsed) => emit(SyncEvent::BodyFetched {
-                        local_id,
-                        parsed: Box::new(parsed),
-                    }),
-                    Err(err) => emit(SyncEvent::Progress(format!(
-                        "could not download the message: {err}"
-                    ))),
-                }
+            // Routed to their own threads by `WorkerHandle::request`.
+            Request::Send(_) | Request::FetchBody(_) => {}
+        }
+    }
+    backend.disconnect();
+}
+
+/// Downloads bodies on demand, the last one asked for first: it is the message on screen.
+fn run_fetcher(
+    mut backend: Box<dyn MailBackend>,
+    requests: Receiver<BodyRequest>,
+    events: Sender<SyncEvent>,
+    offline: &AtomicBool,
+) {
+    let mut pending: Vec<BodyRequest> = Vec::new();
+    loop {
+        pending.extend(requests.try_iter());
+        let Some(request) = pending.pop() else {
+            match requests.recv_timeout(FETCH_IDLE) {
+                Ok(request) => pending.push(request),
+                Err(RecvTimeoutError::Timeout) => backend.disconnect(),
+                Err(RecvTimeoutError::Disconnected) => break,
             }
-            // Routed to the send thread by `WorkerHandle::request`.
-            Request::Send(_) => {}
+            continue;
+        };
+        let BodyRequest {
+            local_id,
+            path,
+            uid,
+        } = request;
+        let result = if offline.load(Ordering::Relaxed) {
+            Err(SyncError::Connection("working offline".into()))
+        } else {
+            fetch_body(backend.as_mut(), &path, uid).or_else(|err| match err {
+                // The server may have dropped the idle connection: once more on a new one.
+                SyncError::Connection(_) | SyncError::Io(_) => {
+                    backend.disconnect();
+                    fetch_body(backend.as_mut(), &path, uid)
+                }
+                err => Err(err),
+            })
+        };
+        let event = match result {
+            Ok(parsed) => SyncEvent::BodyFetched {
+                local_id,
+                parsed: Box::new(parsed),
+            },
+            Err(err) => SyncEvent::BodyFailed {
+                local_id,
+                error: err.to_string(),
+            },
+        };
+        // The owner is gone.
+        if events.send(event).is_err() {
+            break;
         }
     }
     backend.disconnect();
@@ -441,6 +494,36 @@ mod tests {
         let events = until_done(&worker);
         release.store(true, Ordering::Relaxed);
         assert_eq!(events.last(), Some(&SyncEvent::Sent { local_id: 9 }));
+    }
+
+    /// Opening an old (headers-only) message during a sync waited for the end of that sync.
+    #[test]
+    fn body_does_not_wait_for_a_running_sync() {
+        let release = Arc::new(AtomicBool::new(false));
+        let stuck = release.clone();
+        let factory: BackendFactory = Arc::new(move || -> SyncResult<Box<dyn MailBackend>> {
+            Ok(Box::new(StuckSync {
+                server: server(),
+                release: stuck.clone(),
+            }))
+        });
+        let worker = WorkerHandle::spawn(factory, None).unwrap();
+        assert!(worker.request(Request::Sync(sync_input())));
+        let body = |local_id, uid| {
+            Request::FetchBody(BodyRequest {
+                local_id,
+                path: "INBOX".into(),
+                uid,
+            })
+        };
+        assert!(worker.request(body(5, 1)));
+        let event = worker.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, SyncEvent::BodyFetched { local_id: 5, .. }));
+        // A message gone from the server is reported, not left loading.
+        assert!(worker.request(body(6, 99)));
+        let event = worker.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(event, SyncEvent::BodyFailed { local_id: 6, .. }));
+        release.store(true, Ordering::Relaxed);
     }
 
     #[test]

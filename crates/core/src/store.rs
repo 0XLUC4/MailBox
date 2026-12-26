@@ -146,6 +146,18 @@ CREATE INDEX IF NOT EXISTS folders_account ON folders(account_id, position);
 "#,
     // Sync looks up each downloaded message's unlinked twin by Message-ID (`Store::unlinked_twin`).
     "CREATE INDEX IF NOT EXISTS messages_folder_message_id ON messages(folder_id, message_id_header);",
+    // Opening a folder reads this index only (`Store::list_message_headers`): the flags are
+    // stored after the bodies, so reading them from the table walks every body on disk.
+    // The flags index gains `is_pinned` to cover the sync snapshot (`Store::message_flags`).
+    r#"
+CREATE INDEX messages_headers ON messages(
+    folder_id, date DESC, id DESC, account_id, thread_id, from_name, from_email, to_json, cc_json,
+    subject, preview, is_read, is_flagged, is_pinned, importance, categories_json, attachments_json
+);
+DROP INDEX IF EXISTS messages_folder_date;
+DROP INDEX IF EXISTS messages_folder_flags;
+CREATE INDEX messages_folder_flags ON messages(folder_id, is_read, is_flagged, is_pinned);
+"#,
 ];
 
 /// Message and unread counts of a folder, see [`Store::folder_counts`].
@@ -153,6 +165,19 @@ CREATE INDEX IF NOT EXISTS folders_account ON folders(account_id, position);
 pub struct FolderCounts {
     pub total: i64,
     pub unread: i64,
+}
+
+/// `SELECT` list of a [`Message`] without its bodies.
+fn header_columns() -> String {
+    Message::COLUMNS
+        .iter()
+        .map(|column| match *column {
+            "body_text" => "'' AS body_text",
+            "body_html" => "NULL AS body_html",
+            column => column,
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// SQL condition on `messages` selecting a folder (or smart folder), with its parameters.
@@ -201,6 +226,10 @@ impl Store {
         // wait for an fsync, which dominates many small writes (sync, flag changes).
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        // 32 MB of pages (default: 2 MB), so going back to a folder does not read the disk.
+        conn.pragma_update(None, "cache_size", -32_000)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.set_prepared_statement_cache_capacity(64);
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
@@ -288,7 +317,8 @@ impl Store {
                 placeholders.join(", ")
             );
             self.conn
-                .execute(&sql, rusqlite::params_from_iter(values))?;
+                .prepare_cached(&sql)?
+                .execute(rusqlite::params_from_iter(values))?;
             record.set_id(self.conn.last_insert_rowid());
         } else {
             let placeholders = (1..=values.len() + 1)
@@ -305,7 +335,9 @@ impl Store {
                 updates.join(", ")
             );
             let all = std::iter::once(Value::Integer(record.id())).chain(values);
-            self.conn.execute(&sql, rusqlite::params_from_iter(all))?;
+            self.conn
+                .prepare_cached(&sql)?
+                .execute(rusqlite::params_from_iter(all))?;
         }
         Ok(record.id())
     }
@@ -316,7 +348,8 @@ impl Store {
             T::COLUMNS.join(", "),
             T::TABLE
         );
-        Ok(self.conn.query_row(&sql, [id], T::from_row).optional()?)
+        let mut statement = self.conn.prepare_cached(&sql)?;
+        Ok(statement.query_row([id], T::from_row).optional()?)
     }
 
     /// Like [`Store::get`] but a missing row is an [`Error::NotFound`].
@@ -327,7 +360,13 @@ impl Store {
     /// Deletes a row; returns whether it existed.
     pub fn delete<T: Record>(&self, id: Id) -> Result<bool> {
         let sql = format!("DELETE FROM {} WHERE id = ?1", T::TABLE);
-        Ok(self.conn.execute(&sql, [id])? > 0)
+        Ok(self.conn.prepare_cached(&sql)?.execute([id])? > 0)
+    }
+
+    /// Whether a row exists, without loading it.
+    pub fn exists<T: Record>(&self, id: Id) -> Result<bool> {
+        let sql = format!("SELECT 1 FROM {} WHERE id = ?1", T::TABLE);
+        Ok(self.conn.prepare_cached(&sql)?.exists([id])?)
     }
 
     /// Selects records with a trailing SQL `clause` (e.g. `"WHERE folder_id = ?1 ORDER BY date"`).
@@ -401,21 +440,23 @@ impl Store {
     /// Like [`Store::list_messages`] without the bodies (`body_text` empty, `body_html` None):
     /// what the message list shows, at a fraction of the memory.
     pub fn list_message_headers(&self, folder_id: Id) -> Result<Vec<Message>> {
-        let columns = Message::COLUMNS
-            .iter()
-            .map(|column| match *column {
-                "body_text" => "'' AS body_text",
-                "body_html" => "NULL AS body_html",
-                column => column,
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
         let (condition, params) = folder_condition(folder_id);
         let mut statement = self.conn.prepare_cached(&format!(
-            "SELECT id, {columns} FROM messages WHERE {condition} ORDER BY date DESC, id DESC"
+            "SELECT id, {} FROM messages INDEXED BY messages_headers \
+             WHERE {condition} ORDER BY date DESC, id DESC",
+            header_columns()
         ))?;
         let rows = statement.query_map(rusqlite::params_from_iter(params), Message::from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// One message without its bodies, like [`Store::list_message_headers`].
+    pub fn message_header(&self, id: Id) -> Result<Option<Message>> {
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT id, {} FROM messages WHERE id = ?1",
+            header_columns()
+        ))?;
+        Ok(statement.query_row([id], Message::from_row).optional()?)
     }
 
     /// Calls `visit(id, body_text)` for each message of a folder (or smart folder), one row at
@@ -436,8 +477,9 @@ impl Store {
     /// `(id, folder_id, flags)` of every message in the account's folders: what sync compares,
     /// without loading bodies (fast even for a large mailbox).
     pub fn message_flags(&self, account_id: Id) -> Result<Vec<(Id, Id, MessageFlags)>> {
-        let mut statement = self.conn.prepare(
-            "SELECT id, folder_id, is_read, is_flagged, is_pinned FROM messages              WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ?1)",
+        let mut statement = self.conn.prepare_cached(
+            "SELECT id, folder_id, is_read, is_flagged, is_pinned FROM messages \
+             WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ?1)",
         )?;
         let rows = statement.query_map([account_id], |row| {
             Ok((
@@ -463,6 +505,7 @@ impl Store {
 
     /// One row per Message-ID in this account. Prefer the selected copy, then a
     /// visible copy with a body. Never coalesce messages by subject or preview.
+    /// Bodies are left out: the conversation lists the messages, only one is read at a time.
     pub fn reading_thread(
         &self,
         selected: &Message,
@@ -470,11 +513,11 @@ impl Store {
     ) -> Result<Vec<Message>> {
         let sql = format!(
             "SELECT id, {}, message_id_header FROM messages \
-            WHERE account_id = ?1 AND thread_id = ?2 \
-            ORDER BY id = ?3 DESC, (body_text <> '' OR coalesce(body_html, '') <> '') DESC, id DESC",
-            Message::COLUMNS.join(", ")
+            WHERE account_id = ?1 AND thread_id = ?2 ORDER BY id = ?3 DESC, \
+            (messages.body_text <> '' OR coalesce(messages.body_html, '') <> '') DESC, id DESC",
+            header_columns()
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(params![
             selected.account_id,
             selected.thread_id,
@@ -1188,6 +1231,44 @@ pub(crate) mod tests {
             [selected.id, reply.id, unknown.id]
         );
         assert_eq!(store.list_messages(inbox.id).unwrap().len(), 3);
+    }
+
+    /// Reading these from the table walks every message body on disk (20 times slower).
+    #[test]
+    fn hot_queries_never_read_the_bodies() {
+        let store = store();
+        let plan = |sql: &str| -> String {
+            let mut statement = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("; ")
+        };
+        for folder in [
+            "folder_id = 1".to_owned(),
+            SmartFolder::AllInboxes.condition(),
+            SmartFolder::Unread.condition(),
+        ] {
+            let list = plan(&format!(
+                "SELECT id, {} FROM messages INDEXED BY messages_headers \
+                 WHERE {folder} ORDER BY date DESC, id DESC",
+                header_columns()
+            ));
+            assert!(
+                list.contains("COVERING INDEX messages_headers"),
+                "{folder}: {list}"
+            );
+        }
+        let flags = plan(
+            "SELECT id, folder_id, is_read, is_flagged, is_pinned FROM messages \
+             WHERE folder_id IN (SELECT id FROM folders WHERE account_id = 1)",
+        );
+        assert!(flags.contains("messages USING COVERING INDEX"), "{flags}");
     }
 
     #[test]

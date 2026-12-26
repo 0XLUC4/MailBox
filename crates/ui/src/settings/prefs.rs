@@ -49,6 +49,15 @@ pub fn apply(settings: &Settings, window: &mut Window, cx: &mut App) {
     if first || previous.language != settings.language {
         crate::app_menu::set_menus(cx);
     }
+    if previous.icon_color != settings.icon_color {
+        // Deferred: this window is being updated.
+        cx.defer(|cx| {
+            for handle in cx.windows() {
+                // Fails only for a window closed meanwhile.
+                let _ = handle.update(cx, |_, window, cx| crate::titlebar::apply_icon(window, cx));
+            }
+        });
+    }
     // Scales rem-based widgets (inputs, dialogs, menus); 16px rem at the 13px default size.
     let rem = f32::from(settings.font_size) * 16. / 13.;
     if window.rem_size() != px(rem) {

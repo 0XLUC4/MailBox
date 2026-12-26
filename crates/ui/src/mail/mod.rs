@@ -5,6 +5,7 @@
 //! Compose integration: Reply / Reply all / Forward / mailto links call
 //! [`crate::compose::open_compose`] (see [`ops::compose_from`]).
 
+mod attachment_preview;
 mod folder_pane;
 pub(crate) mod html;
 mod list_model;

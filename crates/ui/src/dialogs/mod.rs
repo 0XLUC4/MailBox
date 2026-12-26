@@ -70,7 +70,7 @@ pub fn open_about(window: &mut Window, cx: &mut App) {
                 .items_center()
                 .gap(SPACE_2)
                 .py(SPACE_4)
-                .child(crate::titlebar::app_icon(px(64.)).mb(SPACE_2))
+                .child(crate::titlebar::app_icon(px(64.), cx).mb(SPACE_2))
                 .child(
                     div()
                         .text_size(TEXT_LG)

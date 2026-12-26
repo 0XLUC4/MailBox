@@ -3,8 +3,13 @@
 //! Creating a WebView2 runs a nested Win32 message loop. GPUI only lends its `Window` inside
 //! `update` (App borrowed), and any GPUI task that runs during that loop then panics on the
 //! borrow. So the mail webview is created from a GPUI task, between `update`s, with this handle
-//! copied beforehand (see `mailbox-ui` `mail/webview.rs`). This crate holds the workspace's only
-//! `unsafe` (this handle).
+//! copied beforehand (see `mailbox-ui` `mail/webview.rs`). Also changes a window's icon on Windows,
+//! which GPUI does not offer. This crate holds the workspace's only `unsafe`.
+
+#[cfg(windows)]
+mod icon;
+#[cfg(windows)]
+pub use icon::set_icon;
 
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
 

@@ -1,6 +1,9 @@
 //! Every mutation is a [`Command`]. Applying one returns its inverse command, which gives
 //! undo/redo for free ([`History`]) and a serializable API for a future CLI/agent.
 
+use std::collections::BTreeMap;
+
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -197,28 +200,64 @@ fn apply_inner(store: &Store, command: Command) -> Result<Command> {
             read,
             flagged,
             pinned,
-        } => update_messages(store, &ids, |message| {
-            if let Some(read) = read {
-                message.flags.read = read;
+        } => {
+            // Only the flags being set are part of the undo.
+            let changes = previous_values(store, ids, |message| {
+                let flags = message.flags;
+                let previous = (
+                    read.map(|_| flags.read),
+                    flagged.map(|_| flags.flagged),
+                    pinned.map(|_| flags.pinned),
+                );
+                (previous != (read, flagged, pinned)).then_some(previous)
+            })?;
+            let mut update = store.conn().prepare_cached(
+                "UPDATE messages SET is_read = COALESCE(?2, is_read), \
+                 is_flagged = COALESCE(?3, is_flagged), is_pinned = COALESCE(?4, is_pinned) \
+                 WHERE id = ?1",
+            )?;
+            for id in changes.values().flatten() {
+                update.execute(params![id, read, flagged, pinned])?;
             }
-            if let Some(flagged) = flagged {
-                message.flags.flagged = flagged;
-            }
-            if let Some(pinned) = pinned {
-                message.flags.pinned = pinned;
-            }
-        }),
+            Ok(inverse(changes, |(read, flagged, pinned), ids| {
+                Command::SetMessageFlags {
+                    ids,
+                    read,
+                    flagged,
+                    pinned,
+                }
+            }))
+        }
         Command::MoveMessages { ids, folder_id } => {
             let folder = store.require::<Folder>(folder_id)?;
-            update_messages(store, &ids, |message| {
-                message.folder_id = folder.id;
-                message.account_id = folder.account_id;
-            })
+            let changes = previous_values(store, ids, |message| {
+                (message.folder_id != folder.id).then_some(message.folder_id)
+            })?;
+            let mut update = store.conn().prepare_cached(
+                "UPDATE messages SET folder_id = ?2, account_id = ?3 WHERE id = ?1",
+            )?;
+            for id in changes.values().flatten() {
+                update.execute(params![id, folder.id, folder.account_id])?;
+            }
+            Ok(inverse(changes, |folder_id, ids| Command::MoveMessages {
+                ids,
+                folder_id,
+            }))
         }
         Command::SetMessageCategories { ids, categories } => {
-            update_messages(store, &ids, |message| {
-                message.categories = categories.clone()
-            })
+            let json = serde_json::to_string(&categories)?;
+            let changes = previous_values(store, ids, |message| {
+                (message.categories != categories).then_some(message.categories)
+            })?;
+            let mut update = store
+                .conn()
+                .prepare_cached("UPDATE messages SET categories_json = ?2 WHERE id = ?1")?;
+            for id in changes.values().flatten() {
+                update.execute(params![id, json])?;
+            }
+            Ok(inverse(changes, |categories, ids| {
+                Command::SetMessageCategories { ids, categories }
+            }))
         }
         Command::DeleteMessages { ids } => {
             let inverses = ids
@@ -340,18 +379,31 @@ fn delete<T: Record>(store: &Store, id: Id, restore: fn(Box<T>) -> Command) -> R
     Ok(restore(Box::new(old)))
 }
 
-fn update_messages(store: &Store, ids: &[Id], change: impl Fn(&mut Message)) -> Result<Command> {
-    let mut inverses = Vec::with_capacity(ids.len());
-    for &id in ids {
-        let mut message = store.require::<Message>(id)?;
-        let previous = message.clone();
-        change(&mut message);
-        if message != previous {
-            store.save(&mut message)?;
-            inverses.push(Command::SaveMessage(Box::new(previous)));
+/// Messages to change, grouped by the value to restore on undo. `previous` gets the message
+/// without its bodies and returns `None` when it already has the new value. Messages deleted
+/// since (e.g. by a sync) are skipped.
+fn previous_values<V: Ord>(
+    store: &Store,
+    ids: Vec<Id>,
+    previous: impl Fn(Message) -> Option<V>,
+) -> Result<BTreeMap<V, Vec<Id>>> {
+    let mut groups: BTreeMap<V, Vec<Id>> = BTreeMap::new();
+    for id in ids {
+        if let Some(value) = store.message_header(id)?.and_then(&previous) {
+            groups.entry(value).or_default().push(id);
         }
     }
-    Ok(Command::Batch(inverses))
+    Ok(groups)
+}
+
+/// One command per previous value.
+fn inverse<V>(groups: BTreeMap<V, Vec<Id>>, restore: impl Fn(V, Vec<Id>) -> Command) -> Command {
+    Command::Batch(
+        groups
+            .into_iter()
+            .map(|(value, ids)| restore(value, ids))
+            .collect(),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -472,6 +524,39 @@ mod tests {
         assert!(store.require::<Message>(msg.id).unwrap().flags.read);
         assert!(history.undo(&store).unwrap().is_some());
         assert!(history.undo(&store).unwrap().is_none());
+    }
+
+    #[test]
+    fn undoing_flags_keeps_later_changes_and_skips_deleted_messages() {
+        let (store, inbox, _, mut msg) = setup();
+        let mut gone = message(msg.account_id, inbox.id);
+        store.save(&mut gone).unwrap();
+        let mut history = History::new();
+        history
+            .run(
+                &store,
+                Command::SetMessageFlags {
+                    ids: vec![msg.id, gone.id],
+                    read: Some(true),
+                    flagged: None,
+                    pinned: None,
+                },
+            )
+            .unwrap();
+        // Meanwhile a sync downloads the body, flags the message and deletes the other one.
+        msg.body_text = "Downloaded since".into();
+        msg.flags.read = true;
+        msg.flags.flagged = true;
+        store.save(&mut msg).unwrap();
+        store.delete::<Message>(gone.id).unwrap();
+
+        history.undo(&store).unwrap();
+        msg.flags.read = false;
+        assert_eq!(store.require::<Message>(msg.id).unwrap(), msg);
+        assert!(
+            !store.exists::<Message>(gone.id).unwrap(),
+            "not brought back"
+        );
     }
 
     #[test]

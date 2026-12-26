@@ -18,10 +18,11 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use gpui::*;
@@ -109,10 +110,6 @@ impl MailWebView {
         let page = Arc::new(Mutex::new(Page::default()));
         let served = page.clone();
         let (navigate, new_window, blocked) = (events.clone(), events.clone(), events);
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(20))
-            .redirects(5)
-            .build();
         // WebView2 needs a writable folder even for an InPrivate profile.
         let mut context = wry::WebContext::new(Some(crate::data_dir().join("webview")));
         let builder = wry::WebViewBuilder::new_with_web_context(&mut context);
@@ -147,10 +144,9 @@ impl MailWebView {
                     return responder.respond(placeholder(remote.size));
                 }
                 drop(page);
-                let agent = agent.clone();
                 std::thread::spawn(move || {
-                    let response = match fetch(&agent, &remote.url) {
-                        Some((mime, bytes)) => resource(&mime, bytes),
+                    let response = match fetch_cached(&remote.url) {
+                        Some(picture) => resource(&picture.0, picture.1.clone()),
                         None => placeholder(remote.size),
                     };
                     responder.respond(response);
@@ -472,21 +468,94 @@ fn resource(mime: &str, bytes: Vec<u8>) -> Response<Cow<'static, [u8]>> {
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
 }
 
-/// GETs an http(s) resource for the page (no cookies, no referrer); `None` on any failure.
-fn fetch(agent: &ureq::Agent, url: &str) -> Option<(String, Vec<u8>)> {
+/// MIME type and content of a remote resource.
+type Picture = Arc<(String, Vec<u8>)>;
+
+/// Memory kept for remote pictures already fetched.
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Remote pictures fetched since the app started, least recently used first. Memory only:
+/// nothing about the mail read is left on disk.
+#[derive(Default)]
+struct PictureCache {
+    pictures: HashMap<String, Picture>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl PictureCache {
+    fn get(&mut self, url: &str) -> Option<Picture> {
+        let picture = self.pictures.get(url)?.clone();
+        self.order.retain(|used| used != url);
+        self.order.push_back(url.to_owned());
+        Some(picture)
+    }
+
+    fn insert(&mut self, url: String, picture: Picture) {
+        self.bytes += picture.1.len();
+        if let Some(old) = self.pictures.insert(url.clone(), picture) {
+            self.bytes -= old.1.len();
+            self.order.retain(|used| *used != url);
+        }
+        self.order.push_back(url);
+        while self.bytes > CACHE_BYTES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some(old) = self.pictures.remove(&oldest) {
+                self.bytes -= old.1.len();
+            }
+        }
+    }
+}
+
+/// [`fetch`] through the [`PictureCache`]: coming back to a message shows its pictures at once.
+/// One agent for all: newsletters load dozens of pictures from one host, over kept connections.
+fn fetch_cached(url: &str) -> Option<Picture> {
+    static CACHE: LazyLock<Mutex<PictureCache>> = LazyLock::new(Default::default);
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .redirects(5)
+            .max_idle_connections_per_host(8)
+            .build()
+    });
+    let cache = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(picture) = cache().get(url) {
+        return Some(picture);
+    }
+    let (mime, bytes, cacheable) = fetch(&AGENT, url)?;
+    let picture = Arc::new((mime, bytes));
+    if cacheable {
+        cache().insert(url.to_owned(), picture.clone());
+    }
+    Some(picture)
+}
+
+/// Whether the server lets a response be shown again (a live countdown says no).
+fn may_reuse(cache_control: &str) -> bool {
+    let lower = cache_control.to_ascii_lowercase();
+    !lower
+        .split(',')
+        .any(|directive| matches!(directive.trim(), "no-store" | "no-cache" | "max-age=0"))
+}
+
+/// GETs an http(s) resource for the page (no cookies, no referrer), with [`may_reuse`]; `None`
+/// on any failure.
+fn fetch(agent: &ureq::Agent, url: &str) -> Option<(String, Vec<u8>, bool)> {
     let lower = url.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
         return None;
     }
     let response = agent.get(url).set("User-Agent", "Mailbox").call().ok()?;
     let mime = response.content_type().to_owned();
+    let cacheable = may_reuse(response.header("Cache-Control").unwrap_or_default());
     let mut bytes = Vec::new();
     response
         .into_reader()
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    (bytes.len() as u64 <= MAX_BYTES).then_some((mime, bytes))
+    (bytes.len() as u64 <= MAX_BYTES).then_some((mime, bytes, cacheable))
 }
 
 /// Nothing runs, submits, frames or connects; only the message's own parts load unless `remote`.
@@ -501,7 +570,7 @@ pub fn csp(remote: bool) -> String {
 }
 
 /// A network resource the message would load (picture, background, font), proxied by the app.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Remote {
     pub url: String,
     /// `width`/`height` of the `<img>` showing it (0 when not given), so a blocked picture keeps
@@ -515,7 +584,7 @@ pub struct Prepared {
     pub html: String,
     /// `cid:` references, in `/inline/<n>` order.
     pub cids: Vec<String>,
-    /// Remote references, in `/remote/<n>` order.
+    /// Remote references, in `/remote/<n>` order (a picture used several times is one).
     pub remote: Vec<Remote>,
 }
 
@@ -529,6 +598,7 @@ pub fn prepare(html: &str) -> Prepared {
     let mut prepared = Prepared::default();
     let mut out = String::with_capacity(html.len() + 128);
     let mut rest = 0;
+    let mut known: HashMap<Remote, usize> = HashMap::new();
     for (start, end, in_src) in url_values(&lower) {
         let value = &html[start..end];
         let value_lower = &lower[start..end];
@@ -546,8 +616,12 @@ pub fn prepare(html: &str) -> Prepared {
                 url
             };
             let size = in_src.then(|| img_size(&lower, start)).flatten();
-            prepared.remote.push(Remote { url, size });
-            format!("/remote/{}", prepared.remote.len() - 1)
+            let remote = Remote { url, size };
+            let index = *known.entry(remote).or_insert_with_key(|remote| {
+                prepared.remote.push(remote.clone());
+                prepared.remote.len() - 1
+            });
+            format!("/remote/{index}")
         } else {
             continue;
         };
@@ -693,7 +767,39 @@ fn is_link_tag(before: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Remote, csp, has_remote_content, prepare};
+    use super::{
+        Arc, CACHE_BYTES, PictureCache, Remote, csp, has_remote_content, may_reuse, prepare,
+    };
+
+    #[test]
+    fn a_repeated_picture_is_fetched_once() {
+        let prepared = prepare(concat!(
+            r#"<img src="https://x.example/s.gif" width="1" height="1">"#,
+            r#"<img src="https://x.example/s.gif" width="1" height="1">"#,
+            r#"<img src="https://x.example/s.gif" width="9" height="9">"#,
+        ));
+        assert_eq!(prepared.remote.len(), 2, "one per size");
+        assert_eq!(prepared.html.matches(r#""/remote/0""#).count(), 2);
+    }
+
+    #[test]
+    fn picture_cache_drops_the_least_recently_used() {
+        let picture = || Arc::new((String::new(), vec![0; CACHE_BYTES / 2]));
+        let mut cache = PictureCache::default();
+        cache.insert("a".into(), picture());
+        cache.insert("b".into(), picture());
+        assert!(cache.get("a").is_some());
+        cache.insert("c".into(), picture());
+        assert!(cache.get("b").is_none());
+        assert!(cache.get("a").is_some() && cache.get("c").is_some());
+        assert_eq!(cache.bytes, CACHE_BYTES);
+    }
+
+    #[test]
+    fn live_pictures_are_not_reused() {
+        assert!(may_reuse("") && may_reuse("public, max-age=3600"));
+        assert!(!may_reuse("No-Cache, private") && !may_reuse("max-age=0"));
+    }
 
     #[test]
     fn rewrites_cid_references_in_order() {

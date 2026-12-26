@@ -14,6 +14,8 @@ Windows x64 | macOS Apple Silicon | Linux x64
 
 ![Mailbox inbox with sample messages and an open email](docs/images/screenshot.png)
 
+![App icon colours in Settings > Appearance](docs/images/app-icon.png)
+
 <a id="english"></a>
 
 ## English
@@ -44,6 +46,8 @@ Choose the package for your computer on the [releases page](https://github.com/0
 | Organize your inbox | Use rules, categories and snooze. Hold Shift and press Up or Down to extend or shrink a selection. |
 | Sync now | Press `F9` or choose **Home > Send / receive all**. |
 | Manage calendars and contacts | Connect CalDAV and CardDAV accounts, or import and export `.ics` calendars and `.vcf` contacts. |
+| Preview attachments | Pictures, text, Word documents and, on Windows, the first page of PDFs appear above the message. Select a preview to open the file. |
+| Change the app icon | On Windows, pick a colour under **Settings > Appearance > App icon**. |
 
 On macOS, use Command instead of Ctrl for the shortcuts above.
 
@@ -83,6 +87,8 @@ Choisissez le fichier adapté à votre ordinateur sur la [page de téléchargeme
 | Organiser les messages | Utilisez les règles, les catégories et les rappels. Maintenez Maj et utilisez les flèches haut et bas pour étendre ou réduire la sélection. |
 | Synchroniser | Appuyez sur `F9` ou choisissez **Accueil > Tout envoyer / recevoir**. |
 | Gérer les calendriers et contacts | Connectez vos comptes CalDAV et CardDAV ou importez et exportez les calendriers au format `.ics` et les contacts au format `.vcf`. |
+| Voir les pièces jointes | Images, textes, documents Word et, sous Windows, première page des PDF s’affichent au-dessus du message. Cliquez sur un aperçu pour ouvrir le fichier. |
+| Changer l’icône | Sous Windows, choisissez une couleur dans **Paramètres > Apparence > Icône de l’application**. |
 
 Sur macOS, remplacez Ctrl par Command pour les raccourcis ci-dessus.
 
@@ -122,6 +128,8 @@ Mailbox 是一款使用 Rust 和 [GPUI](https://github.com/zed-industries/zed/tr
 | 整理收件箱 | 使用规则、类别和稍后提醒。按住 Shift 并使用上下方向键可扩大或缩小选择范围。 |
 | 立即同步 | 按 `F9` 或选择**开始 > 全部发送和接收**。 |
 | 管理日历和联系人 | 连接 CalDAV 和 CardDAV 账户，或导入和导出 `.ics` 日历文件与 `.vcf` 联系人文件。 |
+| 预览附件 | 图片、文本、Word 文档以及（在 Windows 上）PDF 首页会显示在邮件上方。点击预览即可打开文件。 |
+| 更换应用图标 | 在 Windows 上，前往**设置 > 外观 > 应用图标**选择颜色。 |
 
 在 macOS 上使用上述快捷键时，请将 Ctrl 换成 Command。
 

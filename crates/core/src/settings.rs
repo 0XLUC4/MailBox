@@ -163,6 +163,34 @@ impl Language {
     ];
 }
 
+/// Colour of the app icon (`assets/icons/<slug>`, rendered by `examples/make_icon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconColor {
+    #[default]
+    White,
+    Blue,
+    Teal,
+    Green,
+    Yellow,
+    Orange,
+    Red,
+    Violet,
+}
+
+impl IconColor {
+    pub const OPTIONS: [(&'static str, Self); 8] = [
+        ("White", Self::White),
+        ("Blue", Self::Blue),
+        ("Teal", Self::Teal),
+        ("Green", Self::Green),
+        ("Yellow", Self::Yellow),
+        ("Orange", Self::Orange),
+        ("Red", Self::Red),
+        ("Violet", Self::Violet),
+    ];
+}
+
 /// Every user preference. Missing fields in the stored JSON fall back to defaults,
 /// so adding a field never breaks an existing database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -171,6 +199,7 @@ pub struct Settings {
     pub theme: ThemePreference,
     /// Accent colour `0xRRGGBB`.
     pub accent: u32,
+    pub icon_color: IconColor,
     pub density: Density,
     /// Base UI font size in px.
     pub font_size: u8,
@@ -196,6 +225,7 @@ impl Default for Settings {
         Self {
             theme: ThemePreference::System,
             accent: 0x3b82f6,
+            icon_color: IconColor::White,
             density: Density::Comfortable,
             font_size: 13,
             ribbon: RibbonMode::Simplified,

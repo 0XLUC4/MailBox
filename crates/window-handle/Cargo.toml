@@ -8,6 +8,9 @@ publish.workspace = true
 [dependencies]
 raw-window-handle.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+
 # Not `workspace = true`: this crate holds the workspace's only `unsafe` blocks (see lib.rs).
 [lints.rust]
 unsafe_code = "deny"
